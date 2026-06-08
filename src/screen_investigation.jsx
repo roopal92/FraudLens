@@ -1,0 +1,337 @@
+/* ============================================================
+   Screen 2 — Investigation workspace + Evidence/Trace panel
+   ============================================================ */
+function Investigation({ selId, setSel, openModal }) {
+  const F = window.FL;
+  const { useState } = React;
+  const [tracePanel, setTracePanel] = useState(true);
+  const [lang, setLang] = useState('en');
+  const [decision, setDecision] = useState(null); // recorded action
+  const t = F.TXNS.find((x) => x.id === selId) || F.TXNS[0];
+
+  const act = (action, label) => {
+    openModal({ kind: 'decision', action, label, txn: t.id, onConfirm: () => setDecision(label) });
+  };
+
+  return (
+    <div style={{ display: 'grid', gridTemplateColumns: tracePanel ? '252px 1fr 380px' : '252px 1fr', height: '100%', overflow: 'hidden' }}>
+      {/* ---- queue rail ---- */}
+      <div style={{ borderRight: '1px solid var(--line)', display: 'flex', flexDirection: 'column', overflow: 'hidden', background: 'var(--bg-1)' }}>
+        <div style={{ padding: '14px 14px 10px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <h3 style={{ fontSize: 13 }}>Review queue</h3>
+            <span className="badge warn">{F.TXNS.filter((x) => x.status === 'queue').length}</span>
+          </div>
+          <div className="chips" style={{ marginTop: 10 }}>
+            {['All', 'High', 'SLA'].map((c, i) => (
+              <span key={c} className={'badge ' + (i === 0 ? 'ac' : 'neu')} style={{ cursor: 'pointer' }}>{c}</span>
+            ))}
+          </div>
+        </div>
+        <div className="scroll" style={{ flex: 1 }}>
+          {F.TXNS.map((x) => {
+            const sel = x.id === t.id;
+            return (
+              <div key={x.id} onClick={() => setSel(x.id)} style={{
+                padding: '11px 14px', borderBottom: '1px solid var(--line-soft)', cursor: 'pointer',
+                background: sel ? 'var(--ac-soft)' : 'transparent', borderLeft: '2px solid ' + (sel ? 'var(--ac)' : 'transparent'),
+              }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span className="num" style={{ fontSize: 11.5, color: sel ? 'var(--tx-hi)' : 'var(--tx-mid)' }}>{x.id}</span>
+                  <Verdict v={x.verdict} />
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 6 }}>
+                  <span className="num" style={{ fontSize: 13, color: 'var(--tx-hi)' }}>{F.inr(x.amount)}</span>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span className="num" style={{ fontSize: 11, color: x.score >= 80 ? '#ff8a86' : x.score >= 55 ? '#ffc46b' : 'var(--ok)' }}>{x.score}</span>
+                    <span style={{ fontSize: 10, color: 'var(--tx-dim)' }}>{x.channel}</span>
+                  </span>
+                </div>
+                <div style={{ fontSize: 10.5, color: 'var(--tx-dim)', marginTop: 4 }}>{x.payee.name} · {x.ago}</div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* ---- main detail ---- */}
+      <div className="scroll" style={{ padding: 20 }}>
+        {/* header */}
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 16 }}>
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <h1 style={{ fontSize: 19 }} className="num">{t.id}</h1>
+              <Verdict v={t.verdict} big />
+              {decision && <span className="badge ok">✓ {decision}</span>}
+            </div>
+            <p style={{ fontSize: 12, color: 'var(--tx-lo)', marginTop: 5 }} className="num">{t.utr} · {t.time} · tenant {t.tenant}</p>
+          </div>
+          <div style={{ textAlign: 'right' }}>
+            <div className="num" style={{ fontSize: 26, fontWeight: 600 }}>{F.inr(t.amount)}</div>
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 4 }}>
+              <span className="badge neu">{t.channel}</span>
+              {!tracePanel && <button className="btn sm" onClick={() => setTracePanel(true)}>Show trace ›</button>}
+            </div>
+          </div>
+        </div>
+
+        {/* the 5 questions answered — risk strip */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 12, marginTop: 18 }}>
+          <div className="card" style={{ padding: 14 }}>
+            <span className="eyebrow">Risk score</span>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginTop: 6 }}>
+              <span className="num" style={{ fontSize: 30, fontWeight: 600, color: t.score >= 80 ? 'var(--risk)' : t.score >= 55 ? 'var(--warn)' : 'var(--ok)' }}>{t.score}</span>
+              <span style={{ fontSize: 12, color: 'var(--tx-lo)' }}>/ 100 · {t.band}</span>
+            </div>
+            <div className="meter" style={{ marginTop: 8 }}><i style={{ width: t.score + '%', background: t.score >= 80 ? 'var(--risk)' : t.score >= 55 ? 'var(--warn)' : 'var(--ok)' }} /></div>
+          </div>
+          <div className="card" style={{ padding: 14 }}>
+            <span className="eyebrow">Confidence band</span>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginTop: 6 }}>
+              <span className="num" style={{ fontSize: 30, fontWeight: 600 }}>{(t.conf * 100).toFixed(0)}%</span>
+              <span style={{ fontSize: 12, color: 'var(--tx-lo)' }}>agent certainty</span>
+            </div>
+            <div className="meter" style={{ marginTop: 8 }}><i style={{ width: (t.conf * 100) + '%', background: 'var(--ac)' }} /></div>
+          </div>
+          <div className="card" style={{ padding: 14 }}>
+            <span className="eyebrow">Recommended action</span>
+            <div style={{ fontSize: 13.5, color: 'var(--tx-hi)', marginTop: 8, fontWeight: 500 }}>{t.recommend}</div>
+            <div style={{ fontSize: 10.5, color: 'var(--tx-dim)', marginTop: 6 }}>policy {t.policy_cites[0].ver}</div>
+          </div>
+        </div>
+
+        {/* parties */}
+        <div className="card" style={{ marginTop: 16 }}>
+          <div className="card-h"><h3>Transaction summary</h3><span className="sub">payer → payee</span></div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr auto 1fr', gap: 16, padding: 16, alignItems: 'center' }}>
+            <Party who={t.payer} role="Payer" />
+            <div style={{ textAlign: 'center', color: 'var(--tx-dim)' }}>
+              <div style={{ fontSize: 18 }}>→</div>
+              <div className="num" style={{ fontSize: 10.5 }}>{t.channel}</div>
+            </div>
+            <Party who={t.payee} role="Payee" risk={t.score >= 70} />
+          </div>
+          <div className="hr" />
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 0, padding: '4px 16px' }}>
+            <Mini k="Device" v={t.device} flag={t.deviceNew} />
+            <Mini k="Location signal" v={t.location} />
+            <Mini k="Anomaly" v={t.locFlag || 'None detected'} flag={!!t.locFlag} />
+          </div>
+        </div>
+
+        {/* contributing signals */}
+        <div className="card" style={{ marginTop: 16 }}>
+          <div className="card-h"><h3>Top contributing signals</h3><span className="sub">rules · ML · graph · agent</span></div>
+          <div style={{ padding: '4px 16px 12px' }}>
+            {t.signals.map((s, i) => <SignalRow key={i} s={s} />)}
+          </div>
+        </div>
+
+        {/* graph + similar */}
+        <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: 16, marginTop: 16, alignItems: 'start' }}>
+          <div className="card">
+            <div className="card-h"><h3>Beneficiary graph</h3><span className="badge risk" style={{ marginLeft: 'auto' }}>mule path</span></div>
+            <div style={{ padding: 12 }}>
+              <GraphMini data={F.GRAPH} />
+              <div style={{ fontSize: 11, color: 'var(--tx-lo)', marginTop: 8, display: 'flex', gap: 14 }}>
+                <span><span style={{ color: 'var(--risk)' }}>—</span> suspicious link</span>
+                <span><span style={{ color: 'var(--tx-lo)' }}>--</span> normal flow</span>
+              </div>
+            </div>
+          </div>
+          <div className="card">
+            <div className="card-h"><h3>Similar past cases</h3><span className="sub">case memory</span></div>
+            <div style={{ padding: '4px 14px 12px' }}>
+              {t.similar.length === 0 && <div style={{ fontSize: 12, color: 'var(--tx-dim)', padding: '16px 0', textAlign: 'center' }}>No similar fraud cases — clean profile.</div>}
+              {t.similar.map((s) => (
+                <div key={s.id} className="kv">
+                  <span className="k num" style={{ color: 'var(--tx-mid)' }}>{s.id}</span>
+                  <span style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <span className="num" style={{ fontSize: 10.5, color: 'var(--tx-lo)' }}>{(s.match * 100).toFixed(0)}%</span>
+                    <span className={'badge ' + (s.outcome.includes('Confirmed') ? 'risk' : 'neu')} style={{ fontSize: 9.5 }}>{s.outcome}</span>
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* agent reasoning + policy evidence */}
+        <div className="card" style={{ marginTop: 16 }}>
+          <div className="card-h"><span className="dot ac" /><h3>Agent reasoning</h3><span className="sub">Gemini · ADK · why this verdict</span></div>
+          <div style={{ padding: 16 }}>
+            <p style={{ fontSize: 13, lineHeight: 1.6, color: 'var(--tx-hi)', margin: 0 }}>{t.agent_summary}</p>
+            <div style={{ marginTop: 14 }}>
+              <span className="eyebrow">Retrieved policy evidence</span>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                {t.policy_cites.map((p) => (
+                  <div key={p.id} onClick={() => openModal({ kind: 'policy', cite: p })} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 10px', background: 'var(--bg-1)', border: '1px solid var(--line)', borderRadius: 'var(--r-sm)', cursor: 'pointer' }}>
+                    <span className="mono" style={{ fontSize: 11, color: 'var(--ac-hi)' }}>{p.id}</span>
+                    <span style={{ fontSize: 12, color: 'var(--tx-mid)' }}>{p.t}</span>
+                    <span className="badge neu" style={{ marginLeft: 'auto' }}>{p.ver}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* reason code preview EN/HI */}
+        <div className="card" style={{ marginTop: 16 }}>
+          <div className="card-h">
+            <h3>Customer reason code</h3>
+            <div className="chips" style={{ marginLeft: 'auto' }}>
+              <span onClick={() => setLang('en')} className={'badge ' + (lang === 'en' ? 'ac' : 'neu')} style={{ cursor: 'pointer' }}>English</span>
+              <span onClick={() => setLang('hi')} className={'badge ' + (lang === 'hi' ? 'ac' : 'neu')} style={{ cursor: 'pointer' }}>हिन्दी</span>
+            </div>
+          </div>
+          <div style={{ padding: 16 }}>
+            <div style={{ background: 'var(--bg-1)', border: '1px solid var(--line)', borderRadius: 'var(--r-sm)', padding: '14px 16px' }}>
+              <p className={lang === 'hi' ? 'deva' : ''} style={{ margin: 0, fontSize: 14, lineHeight: 1.7, color: 'var(--tx-hi)' }}>
+                “{lang === 'en' ? t.reason_en : t.reason_hi}”
+              </p>
+            </div>
+            <div style={{ display: 'flex', gap: 8, marginTop: 10, alignItems: 'center' }}>
+              <span className="eyebrow">Eval</span>
+              {F.TRACE.evals.map((e) => (
+                <span key={e.k} className={'badge ' + (e.pass ? 'ok' : 'risk')} style={{ fontSize: 9.5 }}>{e.k} {(e.v * 100).toFixed(0)}</span>
+              ))}
+              {t.id === 'TXN-9F3A21' && <button className="btn ghost sm" onClick={() => window.__go && window.__go('lab')} style={{ marginLeft: 'auto', color: 'var(--px)' }}>Reason-code weak → fix in Lab →</button>}
+            </div>
+          </div>
+        </div>
+
+        {/* decision panel */}
+        <div className="card" style={{ marginTop: 16, position: 'sticky', bottom: 0, borderColor: 'var(--line-2)', boxShadow: 'var(--sh-2)' }}>
+          <div style={{ padding: 16, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <div style={{ marginRight: 'auto' }}>
+              <span className="eyebrow">Analyst decision</span>
+              <div style={{ fontSize: 12, color: 'var(--tx-lo)', marginTop: 3 }}>Every action writes an immutable audit entry.</div>
+            </div>
+            <button className="btn ok" onClick={() => act('approve', 'Approved ' + t.verdict)}>Approve {t.verdict}</button>
+            <button className="btn" onClick={() => act('override', 'Overridden')}>Override</button>
+            <button className="btn" onClick={() => act('escalate', 'Escalated')}>Escalate</button>
+            <button className="btn ghost" onClick={() => act('evidence', 'Evidence requested')}>Request evidence</button>
+            <button className="btn danger" onClick={() => act('fp', 'Marked false positive')}>False positive</button>
+          </div>
+        </div>
+      </div>
+
+      {/* ---- evidence / trace panel ---- */}
+      {tracePanel && <TracePanel onClose={() => setTracePanel(false)} openModal={openModal} />}
+    </div>
+  );
+}
+
+function Party({ who, role, risk }) {
+  return (
+    <div style={{ border: '1px solid ' + (risk ? 'var(--risk-line)' : 'var(--line)'), background: risk ? 'var(--risk-soft)' : 'var(--bg-1)', borderRadius: 'var(--r-sm)', padding: 12 }}>
+      <span className="eyebrow">{role}{risk && <span style={{ color: 'var(--risk)' }}> · flagged</span>}</span>
+      <div style={{ fontSize: 13.5, color: 'var(--tx-hi)', marginTop: 6, fontWeight: 500 }}>{who.name}</div>
+      <div className="num" style={{ fontSize: 11.5, color: risk ? '#ff9b97' : 'var(--ac-hi)', marginTop: 2 }}>{who.vpa}</div>
+      <div style={{ fontSize: 11, color: 'var(--tx-lo)', marginTop: 2 }}>{who.bank}</div>
+    </div>
+  );
+}
+function Mini({ k, v, flag }) {
+  return (
+    <div style={{ padding: '10px 0' }}>
+      <div className="eyebrow">{k}</div>
+      <div style={{ fontSize: 12, color: flag ? '#ffc46b' : 'var(--tx-mid)', marginTop: 4 }}>{flag && '⚠ '}{v}</div>
+    </div>
+  );
+}
+
+/* ---- right-side evidence/trace panel ---- */
+function TracePanel({ onClose, openModal }) {
+  const F = window.FL;
+  const { useState } = React;
+  const tr = F.TRACE;
+  const [open, setOpen] = useState('s7');
+  const kindCol = { LLM: 'var(--px)', TOOL: 'var(--ac)', RETRIEVER: 'var(--warn)', CHAIN: 'var(--tx-lo)' };
+
+  return (
+    <div style={{ borderLeft: '1px solid var(--line)', display: 'flex', flexDirection: 'column', overflow: 'hidden', background: 'var(--bg-1)' }}>
+      <div style={{ padding: '13px 16px', borderBottom: '1px solid var(--line)', display: 'flex', alignItems: 'center', gap: 10 }}>
+        <span className="dot ac" />
+        <div>
+          <h3 style={{ fontSize: 13 }}>Evidence & trace</h3>
+          <div className="mono" style={{ fontSize: 10.5, color: 'var(--tx-dim)' }}>OpenInference · {tr.id}</div>
+        </div>
+        <button className="btn ghost sm" onClick={onClose} style={{ marginLeft: 'auto' }}>Hide ›</button>
+      </div>
+
+      {/* trace meta */}
+      <div style={{ display: 'flex', gap: 0, borderBottom: '1px solid var(--line)' }}>
+        {[['Latency', tr.totalMs + 'ms'], ['Tokens', (tr.tokens / 1000).toFixed(1) + 'k'], ['Cost', '$' + tr.cost], ['Spans', tr.spans.length]].map(([k, v]) => (
+          <div key={k} style={{ flex: 1, padding: '10px 12px', borderRight: '1px solid var(--line-soft)', textAlign: 'center' }}>
+            <div className="eyebrow" style={{ fontSize: 9 }}>{k}</div>
+            <div className="num" style={{ fontSize: 13, color: 'var(--tx-hi)', marginTop: 2 }}>{v}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* eval scores on this verdict */}
+      <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--line)' }}>
+        <span className="eyebrow">Verdict evals</span>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+          {tr.evals.map((e) => <EvalBadge key={e.k} label={e.k} v={e.v} target={e.k === 'Reason-code' ? 0.85 : 0.9} />)}
+        </div>
+        {tr.evals.some((e) => !e.pass) && (
+          <div style={{ marginTop: 10, padding: '8px 10px', background: 'var(--risk-soft)', border: '1px solid var(--risk-line)', borderRadius: 'var(--r-sm)', fontSize: 11, color: '#ff9b97' }}>
+            ⚠ Reason-code 0.72 — {tr.evals.find((e) => !e.pass).note}
+          </div>
+        )}
+      </div>
+
+      {/* span timeline */}
+      <div className="scroll" style={{ flex: 1, padding: '8px 0' }}>
+        <div style={{ padding: '4px 16px' }}><span className="eyebrow">Trace timeline</span></div>
+        {tr.spans.map((s) => {
+          const isOpen = open === s.id;
+          return (
+            <div key={s.id} style={{ borderBottom: '1px solid var(--line-soft)' }}>
+              <div onClick={() => setOpen(isOpen ? null : s.id)} style={{ display: 'flex', alignItems: 'center', gap: 9, padding: '9px 16px', cursor: 'pointer', background: isOpen ? 'var(--bg-2)' : 'transparent' }}>
+                <span style={{ width: 3, alignSelf: 'stretch', borderRadius: 2, background: kindCol[s.kind], flex: 'none' }} />
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span className="mono" style={{ fontSize: 11.5, color: s.status === 'warn' ? '#ffc46b' : 'var(--tx-hi)' }}>{s.name}</span>
+                    {s.status === 'warn' && <span style={{ color: 'var(--warn)', fontSize: 11 }}>⚠</span>}
+                  </div>
+                  {/* mini gantt */}
+                  <div style={{ position: 'relative', height: 3, background: 'var(--bg-3)', borderRadius: 2, marginTop: 5 }}>
+                    <div style={{ position: 'absolute', left: (s.t0 / tr.totalMs * 100) + '%', width: Math.max(2, s.ms / tr.totalMs * 100) + '%', height: '100%', background: kindCol[s.kind], borderRadius: 2 }} />
+                  </div>
+                </div>
+                <span className="mono" style={{ fontSize: 9.5, color: 'var(--tx-dim)', width: 30, textAlign: 'right' }}>{s.kind}</span>
+                <span className="num" style={{ fontSize: 10.5, color: 'var(--tx-lo)', width: 38, textAlign: 'right' }}>{s.ms}ms</span>
+              </div>
+              {isOpen && (
+                <div className="fade-in" style={{ padding: '4px 16px 12px 28px', fontSize: 11.5 }}>
+                  <SpanKV k="in" v={s.in} />
+                  <SpanKV k="out" v={s.out} accent />
+                  {s.model && <SpanKV k="model" v={s.model} />}
+                  {s.cite && <div style={{ marginTop: 6 }}><span className="badge ac" style={{ fontSize: 9 }}>cited · {s.cite}</span></div>}
+                  {s.warn && <div style={{ marginTop: 8, padding: '7px 9px', background: 'var(--warn-soft)', border: '1px solid var(--warn-line)', borderRadius: 5, color: '#ffc46b', fontSize: 11 }}>⚠ {s.warn}</div>}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      <div style={{ padding: 12, borderTop: '1px solid var(--line)' }}>
+        <button className="btn sm" style={{ width: '100%' }} onClick={() => openModal({ kind: 'trace_raw' })}>Inspect raw spans (engineers)</button>
+      </div>
+    </div>
+  );
+}
+function SpanKV({ k, v, accent }) {
+  return (
+    <div style={{ display: 'flex', gap: 8, padding: '3px 0' }}>
+      <span className="mono" style={{ color: 'var(--tx-dim)', width: 30, flex: 'none' }}>{k}</span>
+      <span style={{ color: accent ? 'var(--ac-hi)' : 'var(--tx-mid)' }}>{v}</span>
+    </div>
+  );
+}
+window.Investigation = Investigation;
