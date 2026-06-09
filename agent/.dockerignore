@@ -1,0 +1,10 @@
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+slice_test.py
+test_pipeline.py
+test_loop.py
+phoenix_verify.py
+.env
+*.db
