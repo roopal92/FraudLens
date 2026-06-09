@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Python
 __pycache__/
 *.py[cod]
@@ -74,3 +75,138 @@ Thumbs.db
 # Misc
 coverage/
 *.log
+=======
+# ==========================================================================
+# FraudLens — monorepo .gitignore
+#   • Next.js / TypeScript cockpit (repo root)
+#   • Python / uv agent backend (agent/)
+# Patterns are unanchored (no leading slash) so they match at any depth,
+# covering both the root cockpit and the agent/ subproject.
+# ==========================================================================
+
+# ---- OS / editor ----
+.DS_Store
+.AppleDouble
+Thumbs.db
+ehthumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+*.iml
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+
+# ==========================================================================
+# Node / Next.js / TypeScript (cockpit)
+# ==========================================================================
+
+# dependencies
+node_modules/
+.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+.npm/
+.bun/
+
+# next.js / build output
+.next/
+out/
+build/
+dist/
+.turbo/
+.vercel/
+
+# typescript
+*.tsbuildinfo
+tsconfig.tsbuildinfo
+next-env.d.ts
+
+# testing / coverage (JS)
+coverage/
+.nyc_output/
+
+# debug logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# ==========================================================================
+# Python / uv (agent backend)
+# ==========================================================================
+
+# virtual environments
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# byte-compiled / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pytype/
+.cache/
+
+# packaging / build artifacts
+*.egg-info/
+.eggs/
+*.egg
+pip-wheel-metadata/
+# (lockfiles uv.lock / bun.lock ARE committed — not ignored)
+
+# coverage (Python)
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.tox/
+.nox/
+
+# ==========================================================================
+# Arize Phoenix / local trace store
+# ==========================================================================
+.phoenix/
+phoenix.db
+*.db
+*.sqlite
+*.sqlite3
+
+# ==========================================================================
+# Browser automation / test artifacts
+# ==========================================================================
+.playwright-mcp/
+playwright-report/
+test-results/
+*.png.tmp
+
+# ==========================================================================
+# Secrets / local config — NEVER commit real env, but keep the examples
+# ==========================================================================
+.env
+.env.*
+!.env.example
+!**/.env.example
+*.pem
+*.key
+secrets.*
+
+# ==========================================================================
+# Misc
+# ==========================================================================
+*.tmp
+*.bak
+.DS_Store
+>>>>>>> 444a5fa (Initial commit)
