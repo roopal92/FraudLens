@@ -2,6 +2,7 @@
 import httpx
 import pytest
 
+from fraudlens_agent import domain
 from fraudlens_agent.server import create_app
 
 from .conftest import make_settings
@@ -77,6 +78,15 @@ async def test_investigation_detail(client):
     assert "quickkart9981@okaxis" in node_ids        # the real payee node
     assert any(n["type"] == "mule" for n in graph["nodes"])  # the real BFS path
 
+    clauses = d["retrieved_clauses"]                 # record shape exposed on the detail
+    assert isinstance(clauses, list) and clauses
+    cites = d["policy_cites"]
+    assert [c["id"] for c in cites] == [f"policy.yaml {cid}" for cid in clauses]
+    for cid, cite in zip(clauses, cites, strict=True):
+        assert cite["t"] == domain.CLAUSES[cid].title
+        assert cite["text"] == domain.CLAUSES[cid].text  # actual clause text from the corpus
+        assert cite["ver"] == d["config_version"]
+
     r404 = await client.get("/api/investigation/TXN-NOPE")
     assert r404.status_code == 404
 
@@ -94,6 +104,25 @@ async def test_approve_cold_is_409(client):
     r = await client.post("/api/improve/approve", json={"proposal_id": "IMP-XXXX"})
     assert r.status_code == 409
     assert r.json() == {"detail": "no pending proposal"}
+
+
+async def test_approve_stale_proposal_is_409():
+    """A pending proposal whose from_version no longer matches the active policy must 409."""
+    app = create_app(make_settings())
+    async with app.router.lifespan_context(app):
+        rt = app.state.rt
+        rt.policy.set_pending({
+            "id": "IMP-STAL", "from_version": "v1.0.0", "to_version": "v1.0.1",
+            "failing_count": 1, "affected": ["TXN-9F3A21"],
+            "config": domain.PolicyConfig(version="v1.0.1"),
+            "rails_passed": True, "experiment": None, "summary": "stale proposal", "payload": {},
+        })
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            r = await c.post("/api/improve/approve", json={"proposal_id": "IMP-STAL"})
+            assert r.status_code == 409
+            assert r.json() == {"detail": "proposal was computed against a stale policy version"}
+        assert rt.policy.current.version == "v2.4.0"  # nothing applied
 
 
 async def test_improve_flow_and_policy_history(client):

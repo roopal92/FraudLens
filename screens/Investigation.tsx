@@ -89,6 +89,11 @@ export function Investigation() {
   const t: Txn | InvestigationDetail = showLive ? detail : mockT;
   const realGraph = showLive ? (detail.graph ?? null) : null;
   const realTrace = showLive ? (detail.traceDetail ?? null) : null;
+  // mule-path badge: derived from the real graph payload when live; the demo
+  // GRAPH is the scripted mule-path scenario, so the badge stays in demo mode
+  const graphRisky = showLive
+    ? !!realGraph && (realGraph.nodes.some((n) => n.risk) || realGraph.edges.some((e) => e.risk))
+    : true;
   const realRcEval = showLive ? detail.evals?.reason_code : undefined;
 
   const queue = queueItems.filter((x) =>
@@ -331,9 +336,11 @@ export function Investigation() {
               <div className="card">
                 <div className="card-h">
                   <h3>Beneficiary graph</h3>
-                  <span className="badge risk" style={{ marginLeft: "auto" }}>
-                    mule path
-                  </span>
+                  {graphRisky && (
+                    <span className="badge risk" style={{ marginLeft: "auto" }}>
+                      mule path
+                    </span>
+                  )}
                 </div>
                 <div style={{ padding: 12 }}>
                   {showLive && !realGraph ? (
@@ -402,7 +409,7 @@ export function Investigation() {
                           openModal({
                             kind: "policy",
                             cite: p,
-                            body: showLive ? detail.retrieved_clauses?.[i] : undefined,
+                            body: showLive ? (p.text ?? detail.retrieved_clauses?.[i]) : undefined,
                             traceId: t.trace,
                           }),
                         )}
@@ -605,6 +612,10 @@ const KIND_COL: Record<string, string> = {
 };
 const kindCol = (k: string) => KIND_COL[k] ?? "var(--tx-lo)";
 
+/** Span status → name color. Unknown statuses off the wire fall back to the default. */
+const STATUS_COL: Record<string, string> = { error: "var(--risk)", warn: "#ffc46b" };
+const statusCol = (st: string) => STATUS_COL[st] ?? "var(--tx-hi)";
+
 function TracePanel({
   onClose,
   openModal,
@@ -744,10 +755,12 @@ function TracePanel({
                 <span style={{ width: 3, alignSelf: "stretch", borderRadius: 2, background: kindCol(s.kind), flex: "none" }} />
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <span className="mono" style={{ fontSize: 11.5, color: s.status === "warn" ? "#ffc46b" : "var(--tx-hi)" }}>
+                    <span className="mono" style={{ fontSize: 11.5, color: statusCol(s.status) }}>
                       {s.name}
                     </span>
-                    {s.status === "warn" && <span style={{ color: "var(--warn)", fontSize: 11 }}>⚠</span>}
+                    {(s.status === "warn" || s.status === "error") && (
+                      <span style={{ color: s.status === "error" ? "var(--risk)" : "var(--warn)", fontSize: 11 }}>⚠</span>
+                    )}
                   </div>
                   {/* mini gantt */}
                   <div style={{ position: "relative", height: 3, background: "var(--bg-3)", borderRadius: 2, marginTop: 5 }}>

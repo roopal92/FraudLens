@@ -173,6 +173,7 @@ function genTrace(): LiveTrace {
     evals: { g, p, rc },
     failing: rc < EVAL_TARGETS.reason_code,
     t: Date.now(),
+    synthetic: true,
   };
 }
 
@@ -366,7 +367,8 @@ function mergeAgg(
       n.health = info;
       changed = true;
     }
-    if (h.tracing.spans > 0 && h.tracing.spans !== a.spans) {
+    // accept 0 — a real zero must replace the fabricated demo seed count
+    if (typeof h.tracing.spans === "number" && h.tracing.spans !== a.spans) {
       n.spans = h.tracing.spans;
       changed = true;
     }
@@ -475,7 +477,9 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       lastFrameAt.current = Date.now();
       setStream((s) => ({
         ...s,
-        stream: [mapAgentTrace(ev), ...s.stream].slice(0, 11),
+        // real frames purge synthetic rows (seed + drift) so the LIVE-tagged
+        // panel and the Phoenix p50/p95/pass-rate only aggregate real traces
+        stream: [mapAgentTrace(ev), ...s.stream.filter((r) => !r.synthetic)].slice(0, 11),
         streamSource: "agent",
         lastVerdict: ev.verdict,
       }));
@@ -488,20 +492,27 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
     if (!agentEnabled()) return;
     let stop = false;
     let cycle = 0;
+    let inFlight = false; // overlap guard — out-of-order health results would flap the badge
     const poll = async () => {
+      if (inFlight) return;
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      const slow = cycle % 3 === 0; // queue + self-queries every 3rd cycle (~9s)
-      cycle += 1;
-      const [h, traces, queue, queries] = await Promise.all([
-        getHealth(),
-        getTraces(80),
-        slow ? getQueue() : Promise.resolve(null),
-        slow ? getPhoenixQueries(8) : Promise.resolve(null),
-      ]);
-      reportHealth(h);
-      if (stop) return;
-      setAgg((a) => mergeAgg(a, h, traces, queue));
-      if (queries && queries.length) setStream((s) => mergeQueries(s, queries));
+      inFlight = true;
+      try {
+        const slow = cycle % 3 === 0; // queue + self-queries every 3rd cycle (~9s)
+        cycle += 1;
+        const [h, traces, queue, queries] = await Promise.all([
+          getHealth(),
+          getTraces(80),
+          slow ? getQueue() : Promise.resolve(null),
+          slow ? getPhoenixQueries(8) : Promise.resolve(null),
+        ]);
+        reportHealth(h);
+        if (stop) return;
+        setAgg((a) => mergeAgg(a, h, traces, queue));
+        if (queries && queries.length) setStream((s) => mergeQueries(s, queries));
+      } finally {
+        inFlight = false;
+      }
     };
     poll();
     const id = setInterval(poll, 3000);

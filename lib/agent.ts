@@ -36,9 +36,29 @@ import type {
 
 const AGENT_URL = (process.env.NEXT_PUBLIC_AGENT_URL || "").replace(/\/$/, "");
 const TIMEOUT_MS = 5000;
+/** Long-running mutations (the self-improvement loop runs real LLM work server-side). */
+const IMPROVE_TIMEOUT_MS = 180_000;
+/** Full investigation detail runs the multi-agent pipeline — slower than a plain read. */
+const DETAIL_TIMEOUT_MS = 30_000;
 
 export function agentEnabled(): boolean {
   return AGENT_URL.length > 0;
+}
+
+/** True when a thrown mutation error was a client-side request timeout. The backend
+ *  may STILL be applying the change — callers must not claim "nothing was shipped". */
+export function isTimeoutError(e: unknown): boolean {
+  return e instanceof Error && (e.name === "TimeoutError" || e.message.startsWith("timeout:"));
+}
+
+/** HTTP status carried by a thrown mutation error, or null for non-HTTP failures
+ *  (network, invalid payload). A 4xx/5xx means the backend genuinely did not apply. */
+export function httpStatus(e: unknown): number | null {
+  if (e instanceof Error && e.name === "HttpError") {
+    const s = (e as Error & { status?: number }).status;
+    if (typeof s === "number") return s;
+  }
+  return null;
 }
 
 /* ---------------- low-level fetch helpers ---------------- */
@@ -49,12 +69,12 @@ function warnInvalid(surface: string): null {
 }
 
 /** GET + JSON parse, gated on agentEnabled(), with a request timeout. */
-async function getJson(path: string): Promise<unknown | null> {
+async function getJson(path: string, timeoutMs: number = TIMEOUT_MS): Promise<unknown | null> {
   if (!agentEnabled()) return null;
   try {
     const r = await fetch(AGENT_URL + path, {
       cache: "no-store",
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!r.ok) return null;
     return (await r.json()) as unknown;
@@ -63,15 +83,26 @@ async function getJson(path: string): Promise<unknown | null> {
   }
 }
 
-/** POST + JSON parse. Throws with the backend's `detail` on non-2xx. */
-async function postJson(path: string, body?: unknown): Promise<unknown> {
+/** POST + JSON parse. Throws with the backend's `detail` on non-2xx (name "HttpError",
+ *  status attached); throws a recognizable "TimeoutError" when the request timed out. */
+async function postJson(path: string, body?: unknown, timeoutMs: number = TIMEOUT_MS): Promise<unknown> {
   if (!agentEnabled()) throw new Error("agent backend not configured (NEXT_PUBLIC_AGENT_URL unset)");
-  const r = await fetch(AGENT_URL + path, {
-    method: "POST",
-    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(TIMEOUT_MS),
-  });
+  let r: Response;
+  try {
+    r = await fetch(AGENT_URL + path, {
+      method: "POST",
+      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (e) {
+    if (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError")) {
+      const err = new Error(`timeout: no response within ${Math.round(timeoutMs / 1000)}s`);
+      err.name = "TimeoutError";
+      throw err;
+    }
+    throw e;
+  }
   let parsed: unknown = null;
   try {
     parsed = (await r.json()) as unknown;
@@ -81,7 +112,10 @@ async function postJson(path: string, body?: unknown): Promise<unknown> {
   if (!r.ok) {
     const detail =
       isObj(parsed) && typeof parsed.detail === "string" ? parsed.detail : `HTTP ${r.status}`;
-    throw new Error(detail);
+    const err = new Error(detail) as Error & { status: number };
+    err.name = "HttpError";
+    err.status = r.status;
+    throw err;
   }
   return parsed;
 }
@@ -143,7 +177,7 @@ function isSignal(v: unknown): boolean {
 }
 
 function isPolicyCite(v: unknown): boolean {
-  return isObj(v) && isStr(v.id) && isStr(v.t) && isStr(v.ver);
+  return isObj(v) && isStr(v.id) && isStr(v.t) && isStr(v.ver) && (v.text === undefined || isStr(v.text));
 }
 
 function isSimilar(v: unknown): boolean {
@@ -333,7 +367,7 @@ export async function getTraces(n = 80): Promise<AgentRecord[] | null> {
 
 /** GET /api/investigation/{txn} — full validated investigation detail. */
 export async function getInvestigationDetail(txnId: string): Promise<InvestigationDetail | null> {
-  const v = await getJson("/api/investigation/" + encodeURIComponent(txnId));
+  const v = await getJson("/api/investigation/" + encodeURIComponent(txnId), DETAIL_TIMEOUT_MS);
   if (v === null) return null;
   const d = asInvestigationDetail(v);
   if (!d) return warnInvalid("investigation-detail");
@@ -365,7 +399,7 @@ export async function getPolicyHistory(): Promise<PolicyHistoryEntry[] | null> {
 /** POST /api/improve/propose — run the real self-improvement loop up to the approval gate.
  *  Throws on transport/HTTP failure; returns null on an invalid payload. */
 export async function proposeImprovement(): Promise<AgentProposal | null> {
-  const v = await postJson("/api/improve/propose");
+  const v = await postJson("/api/improve/propose", undefined, IMPROVE_TIMEOUT_MS);
   const p = asProposal(v);
   if (!p) return warnInvalid("improve-propose");
   return p;
@@ -374,7 +408,7 @@ export async function proposeImprovement(): Promise<AgentProposal | null> {
 /** POST /api/improve/approve — human-approve THE pending proposal by id.
  *  Throws with the backend's detail on 409 (no pending / mismatch / rails failed). */
 export async function approveImprovement(proposalId: string): Promise<ApproveResult | null> {
-  const v = await postJson("/api/improve/approve", { proposal_id: proposalId });
+  const v = await postJson("/api/improve/approve", { proposal_id: proposalId }, IMPROVE_TIMEOUT_MS);
   if (!isApproveResult(v)) return warnInvalid("improve-approve");
   return v;
 }

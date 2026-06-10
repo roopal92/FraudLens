@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import random
 import re
+import threading
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -62,13 +63,14 @@ class RailsFailedError(FraudLensError):
         super().__init__("safety rails failed")
 
 
+class StaleProposalError(FraudLensError):
+    def __init__(self) -> None:
+        super().__init__("proposal was computed against a stale policy version")
+
+
 # ---------------------------------------------------------------------------
 # Formatting helpers
 # ---------------------------------------------------------------------------
-def inr(n: int) -> str:
-    return "₹" + format(int(n), ",d")
-
-
 def inr_short(n: float) -> str:
     if n >= 1e7:
         return f"₹{n / 1e7:.2f} Cr"
@@ -719,30 +721,37 @@ class TxnRegistry:
         self._generated: OrderedDict[str, Txn] = OrderedDict()
         self._capacity = max(8, capacity)
         self._rng = random.Random(seed)
+        # Phoenix-experiment evaluators read the registry from worker threads.
+        self._lock = threading.Lock()
 
     @property
     def graph(self) -> AccountGraph:
         return self._graph
 
     def get(self, txn_id: str) -> Txn:
-        if txn_id in self._seeds:
-            return self._seeds[txn_id]
-        if txn_id in self._generated:
-            self._generated.move_to_end(txn_id)
-            return self._generated[txn_id]
+        with self._lock:
+            if txn_id in self._seeds:
+                return self._seeds[txn_id]
+            if txn_id in self._generated:
+                self._generated.move_to_end(txn_id)
+                return self._generated[txn_id]
         raise UnknownTransactionError(txn_id)
 
     def __contains__(self, txn_id: str) -> bool:
-        return txn_id in self._seeds or txn_id in self._generated
+        with self._lock:
+            return txn_id in self._seeds or txn_id in self._generated
 
     def queue(self) -> list[Txn]:
-        return list(self._seeds.values())
+        with self._lock:
+            return list(self._seeds.values())
 
     def seed_ids(self) -> list[str]:
-        return list(self._seeds.keys())
+        with self._lock:
+            return list(self._seeds.keys())
 
     def count(self) -> int:
-        return len(self._seeds) + len(self._generated)
+        with self._lock:
+            return len(self._seeds) + len(self._generated)
 
     def generate(self) -> Txn:
         """Deterministically generate a realistic new transaction (seeded RNG)."""
@@ -764,9 +773,10 @@ class TxnRegistry:
             ml_mule_p=round(rng.uniform(p_lo, p_hi), 2),
             velocity_payees_9min=rng.randint(3, 8) if risky else rng.randint(0, 2),
         )
-        self._generated[txn.id] = txn
-        while len(self._generated) > self._capacity:
-            self._generated.popitem(last=False)
+        with self._lock:
+            self._generated[txn.id] = txn
+            while len(self._generated) > self._capacity:
+                self._generated.popitem(last=False)
         return txn
 
     def _new_id(self) -> str:

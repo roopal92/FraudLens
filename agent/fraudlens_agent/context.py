@@ -51,12 +51,5 @@ def set_current(w: Working) -> None:
     _CURRENT.set(w)
 
 
-def current() -> Working:
-    w = _CURRENT.get()
-    if w is None:
-        raise RuntimeError("no active FraudLens investigation context")
-    return w
-
-
 def maybe_current() -> Working | None:
     return _CURRENT.get()

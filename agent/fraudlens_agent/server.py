@@ -176,6 +176,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.exception_handler(domain.NoPendingProposalError)
     @app.exception_handler(domain.ProposalMismatchError)
     @app.exception_handler(domain.RailsFailedError)
+    @app.exception_handler(domain.StaleProposalError)
     async def _conflict(_req: Request, exc: domain.FraudLensError):
         return JSONResponse(status_code=409, content={"detail": str(exc)})
 

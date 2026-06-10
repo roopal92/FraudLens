@@ -42,6 +42,17 @@ _CAPTURED_ATTR_PREFIXES = ("openinference.", "llm.token_count", "input.value", "
                            "fraudlens.", "llm.model_name")
 
 
+def phoenix_client(settings: Settings):
+    """A ``phoenix.client.Client`` for the configured endpoint, honouring BOTH
+    PHOENIX_API_KEY (Authorization bearer) and PHOENIX_CLIENT_HEADERS (k=v,k2=v2).
+    Shared by annotations, span queries and experiments."""
+    from phoenix.client import Client
+
+    return Client(base_url=settings.phoenix_base_url,
+                  api_key=settings.phoenix_api_key,
+                  headers=dict(settings.phoenix_headers) or None)
+
+
 class CountingExporter(SpanExporter):
     """Wraps the OTLP exporter and counts export outcomes (thread-safe)."""
 
@@ -266,9 +277,7 @@ class Tracing:
 
         def _send() -> None:
             time.sleep(delay_s)  # allow the batch exporter to ship the span first
-            from phoenix.client import Client
-            client = Client(base_url=self.settings.phoenix_base_url,
-                            api_key=self.settings.phoenix_api_key)
+            client = phoenix_client(self.settings)
             for name, score in scores.items():
                 client.spans.add_span_annotation(
                     span_id=root_span_id,

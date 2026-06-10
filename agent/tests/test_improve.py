@@ -88,6 +88,37 @@ async def test_rails_failed_proposal_cannot_apply(rt):
     assert rt.policy.current.version == "v2.4.0"  # nothing applied
 
 
+async def test_approve_applies_and_skips_evicted_txn(rt):
+    """An affected txn evicted from the registry LRU must not fail the approval:
+    the swap still happens and the evicted txn is reported as skipped."""
+    rt.policy.set_pending({
+        "id": "IMP-EVCT", "from_version": "v2.4.0", "to_version": "v2.4.1",
+        "failing_count": 2, "affected": ["TXN-9F3A21", "TXN-GONE99"],  # second one unknown
+        "config": domain.apply_changes(rt.policy.current, domain.ConfigChanges(
+            add_clauses=["§9"], top_k_delta=1, min_score_delta=-0.06, require_clause="§9")),
+        "rails_passed": True, "experiment": None, "summary": "evicted-txn test", "payload": {},
+    })
+    applied = await rt.improver.approve_and_apply("IMP-EVCT")
+    assert applied["applied_version"] == "v2.4.1"     # the swap happened
+    assert rt.policy.current.version == "v2.4.1"
+    assert applied["skipped"] == ["TXN-GONE99"]       # reported, never raised
+    assert [r["txn"] for r in applied["rerun"]] == ["TXN-9F3A21"]
+    assert applied["reason_code_after"] >= 0.85
+
+
+async def test_approve_stale_from_version_raises(rt):
+    """A pending proposal computed against a superseded policy version cannot apply."""
+    rt.policy.set_pending({
+        "id": "IMP-STAL", "from_version": "v1.0.0", "to_version": "v1.0.1",
+        "failing_count": 1, "affected": ["TXN-9F3A21"],
+        "config": domain.PolicyConfig(version="v1.0.1"),
+        "rails_passed": True, "experiment": None, "summary": "stale proposal", "payload": {},
+    })
+    with pytest.raises(domain.StaleProposalError):
+        await rt.improver.approve_and_apply("IMP-STAL")
+    assert rt.policy.current.version == "v2.4.0"  # nothing applied
+
+
 async def test_failing_cases_deduped_by_txn(rt):
     for _ in range(3):  # same txn investigated repeatedly -> many failing records
         await rt.pipeline.investigate("TXN-9F3A21")

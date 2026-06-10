@@ -87,9 +87,12 @@ export function TopStrip() {
             {connBadge.label}
           </span>
         )}
-        <span className="badge ac" style={{ fontSize: 9.5 }}>
-          <span className="dot ac pulse" style={{ width: 5, height: 5 }} /> {agg.liveTxn.toLocaleString("en-IN")} live
-        </span>
+        {/* drifting txn count is synthetic — hidden while real backend data is live */}
+        {!live && (
+          <span className="badge ac" style={{ fontSize: 9.5 }}>
+            <span className="dot ac pulse" style={{ width: 5, height: 5 }} /> {agg.liveTxn.toLocaleString("en-IN")} live
+          </span>
+        )}
         <span className="badge neu mono" style={{ fontSize: 9.5 }} title={live ? "Active policy version from /healthz" : "Demo policy version"}>
           policy {policyVersion}
         </span>

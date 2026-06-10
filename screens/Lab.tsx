@@ -17,7 +17,7 @@ import { useState, useEffect, useRef, Fragment } from "react";
 import { PROPOSAL, LAB_CHART } from "@/lib/data";
 import { useModal, useToast } from "@/lib/app-context";
 import { LineChart, ExpCompare, DiffView, RailCheck, SourceTag } from "@/components/ui";
-import { proposeImprovement, approveImprovement } from "@/lib/agent";
+import { proposeImprovement, approveImprovement, getImproveHistory, getPolicy, isTimeoutError, httpStatus } from "@/lib/agent";
 import { isLiveData, useConnectionState } from "@/lib/agent-status";
 import { evalPct } from "@/lib/constants";
 import type { AgentProposal, ApproveResult, ExpMetric } from "@/lib/types";
@@ -133,8 +133,13 @@ export function Lab() {
         .catch((e: Error) => {
           if (seq !== opSeq.current) return;
           setPhase('ready');
-          setLiveError('Diagnosis failed: ' + (e.message || 'backend unreachable'));
-          pushToast('Diagnosis failed — ' + (e.message || 'backend unreachable'), 'risk');
+          if (isTimeoutError(e)) {
+            setLiveError('Diagnosis timed out — the backend may still be running the propose loop; re-run diagnosis to pick up its result.');
+            pushToast('Diagnosis timed out — the backend may still be working', 'warn');
+          } else {
+            setLiveError('Diagnosis failed: ' + (e.message || 'backend unreachable'));
+            pushToast('Diagnosis failed — ' + (e.message || 'backend unreachable'), 'risk');
+          }
         });
     } else {
       after(900, () => setPhase('diagnosed'));
@@ -146,6 +151,32 @@ export function Lab() {
     // live: the experiment already ran server-side inside /api/improve/propose —
     // this transition only reveals the real results (no fake work, no fake timing).
     after(liveMode ? 600 : 2000, () => setPhase('tested'));
+  };
+
+  /** Approve timed out client-side — the backend may still have applied the change.
+   *  Reconcile once against improve-history / policy version before claiming anything. */
+  const reconcileApprove = async (seq: number, proposal: AgentProposal) => {
+    const [history, policy] = await Promise.all([getImproveHistory(), getPolicy()]);
+    if (seq !== opSeq.current) return;
+    const entry = history?.find((h) => h.id === proposal.id);
+    const applied =
+      entry?.status === 'applied' ||
+      (proposal.to_version !== undefined && policy?.version === proposal.to_version);
+    if (applied) {
+      const version = entry?.to_version ?? policy?.version ?? proposal.to_version ?? '—';
+      const rcAfter =
+        entry?.experiment?.metrics.find((m) => m.key === 'reason_code')?.prop ??
+        proposal.experiment?.metrics.find((m) => m.key === 'reason_code')?.prop ??
+        0;
+      setLiveApplied({ applied_version: version, proposal_id: proposal.id, rerun: [], reason_code_after: rcAfter });
+      setLiveError(null);
+      pushToast(`${version} activated · confirmed after timeout via improve history`, 'ok');
+      startRerun(0);
+    } else {
+      setPhase('tested');
+      setLiveError('Approval state unknown — the request timed out and the backend does not show the proposal as applied yet. Verify backend state before retrying.');
+      pushToast('Approval state unknown after timeout — verify backend state', 'risk');
+    }
   };
 
   const reviewApprove = () => openModal({
@@ -170,9 +201,19 @@ export function Lab() {
           })
           .catch((e: Error) => {
             if (seq !== opSeq.current) return;
+            if (isTimeoutError(e)) {
+              // the change may still be landing server-side — do NOT claim it wasn't shipped
+              setLiveError('Request timed out — the backend may still be applying the change; reconciling…');
+              pushToast('Approval request timed out — reconciling with the backend…', 'warn');
+              after(3000, () => { void reconcileApprove(seq, lp); });
+              return;
+            }
             setPhase('tested');
-            setLiveError('Approval failed: ' + (e.message || 'backend unreachable'));
-            pushToast('Approval failed — ' + (e.message || 'backend unreachable') + ' · nothing was shipped', 'risk');
+            const status = httpStatus(e);
+            const msg = e.message || 'backend unreachable';
+            setLiveError('Approval failed: ' + msg);
+            // only a backend 4xx/5xx (409 no-pending/mismatch, 404 unknown) proves nothing applied
+            pushToast('Approval failed — ' + msg + (status !== null ? ' · nothing was shipped' : ''), 'risk');
           });
       } else {
         setPhase('approved');
@@ -183,6 +224,11 @@ export function Lab() {
 
   const startRerun = (count: number) => {
     setPhase('rerunning');
+    if (count <= 0) {
+      // nothing to re-run (e.g. reconciled-after-timeout has no rerun payload)
+      after(700, () => setPhase('done'));
+      return;
+    }
     let n = 0;
     const tick = () => {
       n += 1; setRerunN(n);
@@ -391,6 +437,11 @@ export function Lab() {
             <div className="fade-in" style={{ borderTop: '1px solid var(--line)', padding: 16 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
                 <span className="eyebrow">Re-running previously failed transactions</span>
+                {liveMode && liveApplied && (
+                  // honest label: the backend re-run reports per-case "after" only —
+                  // the red value is the experiment-wide baseline avg, not a per-case before
+                  <span className="mono" style={{ fontSize: 9.5, color: 'var(--tx-dim)' }}>baseline avg → after</span>
+                )}
                 <span className="num" style={{ fontSize: 11, color: 'var(--ok)', marginLeft: 'auto' }}>{rerunN}/{rerunCases.length} passing</span>
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: `repeat(${Math.max(rerunCases.length, 1)},1fr)`, gap: 8 }}>
@@ -432,7 +483,10 @@ export function Lab() {
         {phase === 'tested' && (
           <>
             <button className="btn ghost" onClick={() => openModal({ kind: 'moreeval' })}>Request more eval data</button>
-            <button className="btn danger" onClick={() => { clearTimers(); opSeq.current += 1; setPhase('ready'); setLiveProposal(null); }}>Reject</button>
+            <button className="btn danger" onClick={() => {
+              clearTimers(); opSeq.current += 1; setPhase('ready'); setLiveProposal(null);
+              if (liveMode) pushToast('Rejected (local) — the pending proposal remains on the backend until superseded', 'warn');
+            }}>Reject</button>
             <button className="btn ok" onClick={reviewApprove}>Review &amp; approve change →</button>
           </>
         )}

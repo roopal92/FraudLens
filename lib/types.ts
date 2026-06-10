@@ -48,6 +48,8 @@ export interface PolicyCite {
   id: string;
   t: string;
   ver: string;
+  /** clause body text — provided by the live backend; absent in demo mocks */
+  text?: string;
 }
 
 export interface Txn {
@@ -89,7 +91,7 @@ export interface Span {
   t0: number;
   in: string;
   out: string;
-  status: "ok" | "warn";
+  status: "ok" | "warn" | "error";
   cite?: string;
   warn?: string;
   model?: string;
@@ -259,6 +261,8 @@ export interface LiveTrace {
   evals: { g: number; p: number; rc: number } | null;
   failing: boolean;
   t: number;
+  /** fabricated demo row (seed or drift) — purged from the stream once real SSE frames arrive */
+  synthetic?: boolean;
 }
 
 /** A Phoenix self-query log row (real: GET /api/phoenix/queries; demo: synthetic). */
@@ -336,6 +340,15 @@ export interface AgentTxn {
   sim_swap: boolean;
 }
 
+/** Signal item as it appears on the agent wire — uses `weight`, not the cockpit Signal's `w`. */
+export interface AgentSignal {
+  src: string;
+  label: string;
+  weight: number;
+  cls: SignalClass;
+  detail?: string;
+}
+
 export interface AgentRecord {
   trace_id: string;
   txn: string;
@@ -349,7 +362,7 @@ export interface AgentRecord {
   };
   reason_code?: { en: string; hi: string; cited_clauses: string[] };
   evals: { groundedness: number; policy_fit: number; reason_code: number };
-  signals?: Signal[];
+  signals?: AgentSignal[];
   retrieved_clauses?: string[];
   similar_cases?: { id: string; match: number; outcome: string }[];
   graph_path?: string;

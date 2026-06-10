@@ -166,8 +166,3 @@ def score_policy_fit(verdict: Any, retrieved_clauses: list[str], txn: domain.Txn
         return 0.92  # nothing retrieved prescribes anything: no violation, but no positive evidence either
     frac = sum(1 for c in applicable if domain.clause_satisfied(c, txn, v)) / len(applicable)
     return _clip(0.55 + 0.40 * frac)
-
-
-def failing(evals: Mapping[str, float], targets: Mapping[str, float] | None = None) -> bool:
-    t = targets or EVAL_TARGETS
-    return any(float(evals.get(k, 1.0)) < t[k] for k in ("groundedness", "policy_fit", "reason_code"))

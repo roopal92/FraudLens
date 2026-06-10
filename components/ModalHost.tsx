@@ -215,7 +215,10 @@ export function ModalHost() {
         </Modal>
       );
 
-    case "policy":
+    case "policy": {
+      // live clause body: explicit body plumbed by the caller, or the backend's
+      // `text` on the cite itself; demo cites keep the substring-matched mock text
+      const clauseText = m.body ?? m.cite.text;
       return (
         <Modal
           title={m.cite.id}
@@ -243,7 +246,7 @@ export function ModalHost() {
           >
             <span style={{ color: "var(--tx-dim)" }}># {m.cite.id}</span>
             <br />
-            {m.body ??
+            {clauseText ??
               (m.cite.id.includes("4.2")
                 ? "when: new_beneficiary AND amount > rolling_30d_max\nthen: verdict = block\n      require: step_up_reverification\n      weight: 0.31"
                 : m.cite.id.includes("7.1")
@@ -251,7 +254,7 @@ export function ModalHost() {
                   : "clause definition · retrieved as evidence for this verdict (illustrative).")}
           </div>
           <div style={{ marginTop: 12, fontSize: 12, color: "var(--tx-lo)" }}>
-            {m.body ? "Retrieved live as evidence" : "Cited"} in trace{" "}
+            {clauseText ? "Retrieved live as evidence" : "Cited"} in trace{" "}
             <span className="mono" style={{ color: "var(--ac-hi)" }}>
               {m.traceId ?? TRACE.id}
             </span>{" "}
@@ -259,6 +262,7 @@ export function ModalHost() {
           </div>
         </Modal>
       );
+    }
 
     case "export":
       return (
@@ -376,7 +380,7 @@ export function ModalHost() {
             {tr.spans.map((s) => (
               <div key={s.id} style={{ padding: "6px 0", borderBottom: "1px solid var(--line-soft)", whiteSpace: "pre-wrap" }}>
                 <div>
-                  <span style={{ color: s.status === "warn" ? "#ffc46b" : "var(--ac-hi)" }}>{s.name}</span>
+                  <span style={{ color: s.status === "error" ? "var(--risk)" : s.status === "warn" ? "#ffc46b" : "var(--ac-hi)" }}>{s.name}</span>
                   <span style={{ color: "var(--tx-dim)" }}>
                     {"  "}· {s.kind} · {s.ms}ms · t0={s.t0}ms · {s.status}
                   </span>

@@ -32,11 +32,14 @@ from .config import Settings
 from .context import Working, set_current
 from .pipeline import Pipeline
 from .store import InvestigationStore, QueryLog
-from .tracing import Tracing
+from .tracing import Tracing, phoenix_client
 
 logger = logging.getLogger("fraudlens.improve")
 
 _APP = "fraudlens-improve"
+# SpanQuery budgets: the outer wait_for must cover BOTH inner client calls plus slack.
+_SPANQUERY_CLIENT_TIMEOUT_S = 8.0
+_SPANQUERY_BUDGET_S = 2 * _SPANQUERY_CLIENT_TIMEOUT_S + 2.0
 
 
 class Improver:
@@ -113,7 +116,8 @@ class Improver:
         if self._settings.phoenix_endpoint:
             try:
                 txns = await asyncio.wait_for(
-                    asyncio.to_thread(self._phoenix_failing_txns, target), timeout=10.0)
+                    asyncio.to_thread(self._phoenix_failing_txns, target),
+                    timeout=_SPANQUERY_BUDGET_S)
             except Exception as e:
                 self._query_log.add(query=f"SpanQuery reason_code < {target}",
                                     result=f"error: {e.__class__.__name__}", source="phoenix")
@@ -132,20 +136,20 @@ class Improver:
 
     def _latest_per_txn(self) -> list[dict[str, Any]]:
         """Newest record per transaction, restricted to the CURRENT config version —
-        traces produced under a superseded policy are no longer actionable."""
+        traces produced under a superseded policy are no longer actionable. Records
+        whose txn has been evicted from the registry LRU are dropped too."""
         current_version = self._policy.current.version
         latest: dict[str, dict[str, Any]] = {}
         for rec in self._store.recent(self._settings.store_capacity):  # newest first
             latest.setdefault(rec["txn"], rec)
-        return [r for r in latest.values() if r.get("config_version") == current_version]
+        return [r for r in latest.values()
+                if r.get("config_version") == current_version and r["txn"] in self._registry]
 
     def _phoenix_failing_txns(self, target: float) -> set[str] | None:
         """Sync Phoenix read (runs in a thread). Returns failing txn ids or None."""
-        from phoenix.client import Client
         from phoenix.client.types.spans import SpanQuery
 
-        client = Client(base_url=self._settings.phoenix_base_url,
-                        api_key=self._settings.phoenix_api_key)
+        client = phoenix_client(self._settings)
         conditions = [
             f"annotations['reason_code'].score < {target}",   # real eval annotations
             f"eval.reason_code < {target}",                   # attribute fallback
@@ -155,7 +159,8 @@ class Improver:
             try:
                 df = client.spans.get_spans_dataframe(
                     query=SpanQuery().where(condition),
-                    project_name=self._settings.phoenix_project, limit=1000, timeout=8)
+                    project_name=self._settings.phoenix_project, limit=1000,
+                    timeout=_SPANQUERY_CLIENT_TIMEOUT_S)
             except Exception as e:
                 self._query_log.add(query=query_repr, result=f"error: {e.__class__.__name__}",
                                     source="phoenix")
@@ -189,6 +194,7 @@ class Improver:
 
     def _summarize(self, failing: list[dict[str, Any]],
                    target: float) -> tuple[dict[str, Any], list[domain.Txn]]:
+        failing = [r for r in failing if r["txn"] in self._registry]  # skip evicted txns
         txns = [self._registry.get(r["txn"]) for r in failing]
         keys = ("groundedness", "policy_fit", "reason_code")
         avg = {k: round(sum(r["evals"][k] for r in failing) / len(failing), 2) for k in keys}
@@ -227,6 +233,8 @@ class Improver:
     async def run_experiment(
         self, txn_ids: list[str], base_cfg: domain.PolicyConfig, prop_cfg: domain.PolicyConfig
     ) -> dict[str, Any]:
+        txn_ids = [tid for tid in txn_ids if tid in self._registry]  # skip evicted txns
+
         async def one(tid: str) -> tuple[dict[str, float], dict[str, float]]:
             async with self._experiment_sem:
                 base = await self._pipeline.investigate(tid, cfg=base_cfg, record=False)
@@ -260,10 +268,7 @@ class Improver:
         """Create a real Phoenix dataset of the failing cases and run a real
         experiment (task = investigate under the proposed config, evaluators =
         the rubric). Sync; runs in a thread."""
-        from phoenix.client import Client
-
-        client = Client(base_url=self._settings.phoenix_base_url,
-                        api_key=self._settings.phoenix_api_key)
+        client = phoenix_client(self._settings)
         suffix = uuid.uuid4().hex[:6]
         dataset = client.datasets.create_dataset(
             name=f"fraudlens-failing-{suffix}",
@@ -391,6 +396,8 @@ class Improver:
             raise domain.NoPendingProposalError()
         if proposal_id != pending["id"]:
             raise domain.ProposalMismatchError()
+        if pending["from_version"] != self._policy.current.version:
+            raise domain.StaleProposalError()
         if not pending["rails_passed"]:
             raise domain.RailsFailedError()
 
@@ -401,9 +408,17 @@ class Improver:
             self._tracing.set_output(sp, new_cfg.version)
 
         rerun = []
+        skipped = []
         for tid in pending["affected"]:
-            rec = await self._pipeline.investigate(tid)  # under the now-active config
+            try:
+                rec = await self._pipeline.investigate(tid)  # under the now-active config
+            except domain.UnknownTransactionError:
+                skipped.append(tid)  # evicted from the registry LRU since the proposal
+                continue
             rerun.append({"txn": tid, "reason_code": rec["evals"]["reason_code"]})
         avg_rc = round(sum(x["reason_code"] for x in rerun) / max(1, len(rerun)), 2)
-        return {"applied_version": new_cfg.version, "proposal_id": pending["id"],
-                "rerun": rerun, "reason_code_after": avg_rc}
+        result = {"applied_version": new_cfg.version, "proposal_id": pending["id"],
+                  "rerun": rerun, "reason_code_after": avg_rc}
+        if skipped:
+            result["skipped"] = skipped
+        return result

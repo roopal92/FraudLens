@@ -192,7 +192,9 @@ async def investigation_detail(
                 **({"detail": s["detail"]} if s.get("detail") else {})} for s in rec["signals"]]
     cites = [{"id": f"policy.yaml {c}",
               "t": domain.CLAUSES[c].title if c in domain.CLAUSES else "policy clause",
-              "ver": rec["config_version"]} for c in clauses]
+              "ver": rec["config_version"],
+              **({"text": domain.CLAUSES[c].text} if c in domain.CLAUSES else {})}
+             for c in clauses]
     similar = [{"id": c["id"], "match": c["match"], "outcome": c["outcome"], "amt": c.get("amt", 0)}
                for c in rec["similar_cases"]]
 
@@ -208,6 +210,7 @@ async def investigation_detail(
         "sla": "Breaching" if v["verdict"] == "block" else "On track",
         "priority": 1 if v["score"] >= 70 else (2 if v["score"] >= 40 else 3),
         "signals": signals, "reason_en": rc["en"], "reason_hi": rc["hi"],
+        "retrieved_clauses": clauses,
         "agent_summary": v["summary"], "similar": similar, "policy_cites": cites,
         "recommend": _RECOMMEND[v["verdict"]], "trace": rec["trace_id"],
         "evals": ev, "graph": _graph_payload(t, pipeline.registry.graph),

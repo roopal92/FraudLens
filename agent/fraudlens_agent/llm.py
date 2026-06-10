@@ -69,11 +69,6 @@ class FallbackTracker:
         with self._lock:
             return self._last_time is not None and (time.time() - self._last_time) <= window_s
 
-    def snapshot(self) -> dict[str, Any]:
-        with self._lock:
-            return {"fallback_count": self._count, "last_error": self._last_error,
-                    "last_fallback_at": self._last_time}
-
 
 class DeterministicLlm(BaseLlm):
     """Offline stand-in: computes a schema-valid response per agent."""
