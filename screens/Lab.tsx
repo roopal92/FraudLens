@@ -2,18 +2,30 @@
 /* ============================================================
    Screen 3 — Self-Improvement Lab  (HERO)
    Trace → Eval → Query → Diagnose → Propose → Experiment →
-   Approve → Version → Re-run  (animated approval loop)
+   Approve → Version → Re-run
+
+   LIVE mode: the loop is REAL. Diagnosis calls POST /api/improve/
+   propose and renders the backend's actual diagnosis / proposal /
+   rails / experiment; approval calls POST /api/improve/approve with
+   the proposal id and renders the actual re-run results. Failures
+   surface as errors — the UI never fakes success.
+
+   DEMO mode: the original scripted choreography, clearly labeled
+   "simulated".
    ============================================================ */
 import { useState, useEffect, useRef, Fragment } from "react";
 import { PROPOSAL, LAB_CHART } from "@/lib/data";
 import { useModal, useToast } from "@/lib/app-context";
-import { LineChart, ExpCompare, DiffView, RailCheck } from "@/components/ui";
-import { agentEnabled, proposeImprovement, approveImprovement } from "@/lib/agent";
+import { LineChart, ExpCompare, DiffView, RailCheck, SourceTag } from "@/components/ui";
+import { proposeImprovement, approveImprovement } from "@/lib/agent";
+import { isLiveData, useConnectionState } from "@/lib/agent-status";
+import { evalPct } from "@/lib/constants";
+import type { AgentProposal, ApproveResult, ExpMetric } from "@/lib/types";
 
 const LOOP_STAGES = [
   { k: 'Trace',      d: 'OpenInference' },
   { k: 'Eval',       d: 'LLM-judge' },
-  { k: 'Query',      d: 'Phoenix MCP' },
+  { k: 'Query',      d: 'Phoenix' },
   { k: 'Diagnose',   d: 'Pattern' },
   { k: 'Propose',    d: 'Bounded edit' },
   { k: 'Experiment', d: 'Baseline vs prop' },
@@ -30,65 +42,171 @@ const RERUN_CASES = [
   { id: 'TR-9F36B5', txn: 'TXN-9F36B5', before: 0.68, after: 0.87 },
 ];
 
-const PHASE_IDX: Record<string, number> = { ready: 3, diagnosed: 4, experimenting: 5, tested: 6, approved: 7, rerunning: 8, done: 9 };
+type Phase = 'ready' | 'diagnosing' | 'diagnosed' | 'experimenting' | 'tested' | 'approved' | 'rerunning' | 'done';
+
+const PHASE_IDX: Record<Phase, number> = {
+  ready: 3, diagnosing: 3, diagnosed: 4, experimenting: 5, tested: 6, approved: 7, rerunning: 8, done: 9,
+};
+
+const METRIC_LABELS: Record<string, string> = {
+  groundedness: 'Groundedness',
+  policy_fit: 'Policy-fit',
+  reason_code: 'Reason-code',
+};
 
 export function Lab() {
   const { openModal } = useModal();
   const P = PROPOSAL;
   const pushToast = useToast();
-  const [phase, setPhase] = useState<string>('ready');
+  const conn = useConnectionState();
+  const liveMode = isLiveData(conn);
+  const [phase, setPhase] = useState<Phase>('ready');
   const [rerunN, setRerunN] = useState<number>(0);
+  const [liveProposal, setLiveProposal] = useState<AgentProposal | null>(null);
+  const [liveApplied, setLiveApplied] = useState<ApproveResult | null>(null);
+  const [liveError, setLiveError] = useState<string | null>(null);
   const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
+  /** bumped on rollback/unwind so in-flight async results are discarded */
+  const opSeq = useRef(0);
 
-  useEffect(() => () => timers.current.forEach(clearTimeout), []);
+  useEffect(() => {
+    const pending = timers.current;
+    return () => pending.forEach(clearTimeout);
+  }, []);
   const after = (ms: number, fn: () => void) => { const id = setTimeout(fn, ms); timers.current.push(id); };
+  const clearTimers = () => { timers.current.forEach(clearTimeout); timers.current = []; };
 
-  const activeIdx = PHASE_IDX[phase] ?? -1;
-  const tested = ['tested', 'approved', 'rerunning', 'done'].includes(phase);
-  const showProposal = phase !== 'ready';
-  const revealChart = ['rerunning', 'done'].includes(phase);
+  /* ---- display values: real proposal when live, scripted mock otherwise ---- */
+  const lp = liveMode && liveProposal?.awaiting_approval ? liveProposal : null;
+  const failingTraces = lp ? lp.failing_count : liveMode && !lp ? null : P.failingTraces;
+  const cluster = lp?.diagnosis?.failure_mode ?? P.cluster;
+  const diagnosisText = lp?.diagnosis?.pattern ?? P.diagnosis;
+  const affected = lp
+    ? lp.affected.slice(0, 4).concat(lp.affected.length > 4 ? [`+${lp.affected.length - 4} more`] : [])
+    : P.affected;
+  const interventionType = lp?.proposal?.intervention_type ?? P.interventionType;
+  const diff = lp?.proposal
+    ? { file: 'policy.yaml', before: lp.proposal.diff_before, after: lp.proposal.diff_after }
+    : P.diff;
+  const rails = lp?.rails
+    ? lp.rails.rails.map((r) => ({ k: r.name, detail: r.detail, pass: r.passed }))
+    : P.rails;
+  const expMetrics: ExpMetric[] = lp?.experiment
+    ? lp.experiment.metrics.map((m) => ({ k: METRIC_LABELS[m.key] ?? m.key, base: m.base, prop: m.prop, target: m.target }))
+    : P.experiment.metrics;
+  const expId = lp?.experiment?.id ?? P.experiment.id;
+  const expCases = lp?.experiment?.cases ?? P.experiment.cases;
+  const expRuntime = lp ? 'live' : P.experiment.runtime;
+  const rcMetric = expMetrics.find((m) => m.k === 'Reason-code');
+  const rcDelta = rcMetric ? evalPct(rcMetric.prop) - evalPct(rcMetric.base) : 0;
+  const rerunCases = liveMode && liveApplied
+    ? liveApplied.rerun.map((r) => ({ id: r.txn, txn: r.txn, before: rcMetric?.base ?? 0, after: r.reason_code }))
+    : RERUN_CASES;
+  const shippedVersion = liveMode ? liveApplied?.applied_version ?? '—' : 'v2.4.1';
+  const doneBanner = liveMode && liveApplied
+    ? `${liveApplied.rerun.length} traces re-run · reason-code now ${evalPct(liveApplied.reason_code_after)}`
+    : `All ${P.failingTraces} traces now pass · reason-code ${evalPct(P.experiment.metrics[2].base)} → ${evalPct(P.experiment.metrics[2].prop)}`;
 
-  const runDiagnosis = () => { setPhase('diagnosing'); after(900, () => setPhase('diagnosed')); };
+  const activeIdx = PHASE_IDX[phase];
+  const tested = (['tested', 'approved', 'rerunning', 'done'] as Phase[]).includes(phase);
+  const showProposal = phase !== 'ready' && phase !== 'diagnosing' && (!liveMode || lp !== null);
+  const revealChart = (['rerunning', 'done'] as Phase[]).includes(phase);
+
+  /* ---- phase actions ---- */
+  const runDiagnosis = () => {
+    setLiveError(null);
+    setPhase('diagnosing');
+    if (liveMode) {
+      const seq = ++opSeq.current;
+      proposeImprovement()
+        .then((p) => {
+          if (seq !== opSeq.current) return;
+          if (!p) throw new Error('backend returned an invalid proposal payload');
+          if (!p.awaiting_approval) {
+            setPhase('ready');
+            pushToast(p.message || 'Agent reports healthy — no failing traces above threshold', 'ok');
+            return;
+          }
+          setLiveProposal(p);
+          setPhase('diagnosed');
+        })
+        .catch((e: Error) => {
+          if (seq !== opSeq.current) return;
+          setPhase('ready');
+          setLiveError('Diagnosis failed: ' + (e.message || 'backend unreachable'));
+          pushToast('Diagnosis failed — ' + (e.message || 'backend unreachable'), 'risk');
+        });
+    } else {
+      after(900, () => setPhase('diagnosed'));
+    }
+  };
+
   const runExperiment = () => {
     setPhase('experimenting');
-    if (agentEnabled()) {
-      proposeImprovement()
-        .then((d) => {
-          const rc = (d as { experiment?: { id: string; metrics: { key: string; base: number; prop: number; delta: number }[] } })?.experiment;
-          const m = rc?.metrics?.find((x) => x.key === 'reason_code');
-          if (m) pushToast(`Live agent · ${rc!.id}: reason-code ${m.base.toFixed(2)} → ${m.prop.toFixed(2)} (+${Math.round(m.delta * 100)} pts)`, 'px');
-        })
-        .catch(() => pushToast('Agent backend unreachable — showing demo data', 'warn'));
-    }
-    after(2000, () => setPhase('tested'));
+    // live: the experiment already ran server-side inside /api/improve/propose —
+    // this transition only reveals the real results (no fake work, no fake timing).
+    after(liveMode ? 600 : 2000, () => setPhase('tested'));
   };
+
   const reviewApprove = () => openModal({
     kind: 'approval',
     proposal: P,
+    agentProposal: lp ?? undefined,
     onConfirm: () => {
-      if (agentEnabled()) {
-        approveImprovement()
-          .then((d) => {
-            const r = d as { applied_version: string; reason_code_after: number };
-            pushToast(`Live agent · ${r.applied_version} activated · reason-code now ${r.reason_code_after}`, 'ok');
+      if (liveMode) {
+        if (!lp) {
+          pushToast('No pending live proposal to approve', 'risk');
+          return;
+        }
+        const seq = ++opSeq.current;
+        setPhase('approved');
+        approveImprovement(lp.id)
+          .then((res) => {
+            if (seq !== opSeq.current) return;
+            if (!res) throw new Error('backend returned an invalid approval payload');
+            setLiveApplied(res);
+            pushToast(`${res.applied_version} activated · reason-code now ${evalPct(res.reason_code_after)}`, 'ok');
+            startRerun(res.rerun.length);
           })
-          .catch(() => {});
+          .catch((e: Error) => {
+            if (seq !== opSeq.current) return;
+            setPhase('tested');
+            setLiveError('Approval failed: ' + (e.message || 'backend unreachable'));
+            pushToast('Approval failed — ' + (e.message || 'backend unreachable') + ' · nothing was shipped', 'risk');
+          });
+      } else {
+        setPhase('approved');
+        after(700, () => startRerun(RERUN_CASES.length));
       }
-      setPhase('approved');
-      after(700, () => {
-        setPhase('rerunning');
-        let n = 0;
-        const tick = () => {
-          n += 1; setRerunN(n);
-          if (n < RERUN_CASES.length) after(520, tick);
-          else after(700, () => setPhase('done'));
-        };
-        after(500, tick);
-      });
     },
   });
 
-  const rollback = () => openModal({ kind: 'rollback', onConfirm: () => { setPhase('ready'); setRerunN(0); } });
+  const startRerun = (count: number) => {
+    setPhase('rerunning');
+    let n = 0;
+    const tick = () => {
+      n += 1; setRerunN(n);
+      if (n < count) after(520, tick);
+      else after(700, () => setPhase('done'));
+    };
+    after(500, tick);
+  };
+
+  const rollback = () => openModal({
+    kind: 'rollback',
+    simulated: true,
+    onConfirm: () => {
+      // cancel every pending timer + in-flight op so the loop can't jump forward after reset
+      clearTimers();
+      opSeq.current += 1;
+      setPhase('ready');
+      setRerunN(0);
+      setLiveProposal(null);
+      setLiveApplied(null);
+      setLiveError(null);
+      if (liveMode) pushToast('Rollback is simulated — the backend contract has no rollback endpoint', 'warn');
+    },
+  });
 
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
@@ -97,12 +215,19 @@ export function Lab() {
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <h1 style={{ fontSize: 20 }}>Self-Improvement Lab</h1>
-            <span className="badge px"><span className="dot px pulse" style={{ width: 6, height: 6 }} /> {P.id}</span>
+            <span className="badge px"><span className="dot px pulse" style={{ width: 6, height: 6 }} /> {lp?.id ?? (liveMode ? 'live agent' : P.id)}</span>
+            <SourceTag
+              mode={liveMode ? 'live' : 'demo'}
+              title={liveMode ? 'Loop runs on the real agent backend' : 'Simulated loop — scripted demo choreography, no backend'}
+            />
           </div>
-          <p style={{ fontSize: 12.5, color: 'var(--tx-lo)', marginTop: 4 }}>The agent reads its own failing traces, proposes a bounded fix, and waits for your approval. Nothing ships without a human.</p>
+          <p style={{ fontSize: 12.5, color: 'var(--tx-lo)', marginTop: 4 }}>
+            The agent reads its own failing traces, proposes a bounded fix, and waits for your approval. Nothing ships without a human.
+            {!liveMode && ' (Simulated in demo mode.)'}
+          </p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
-          {phase === 'done' && <span className="badge ok">✓ Shipped · v2.4.1</span>}
+          {phase === 'done' && <span className="badge ok">✓ Shipped · {shippedVersion}</span>}
           <button className="btn ghost sm" onClick={rollback} disabled={phase === 'ready'}>Rollback</button>
         </div>
       </div>
@@ -139,60 +264,87 @@ export function Lab() {
 
       {/* body */}
       <div className="scroll" style={{ flex: 1, padding: 22, display: 'flex', flexDirection: 'column', gap: 16 }}>
+        {liveError && (
+          <div className="card" style={{ borderColor: 'var(--risk-line)', padding: '12px 16px', display: 'flex', alignItems: 'center', gap: 10 }}>
+            <span className="dot risk" />
+            <span style={{ fontSize: 12.5, color: '#ff9b97', flex: 1 }}>{liveError}</span>
+            <button className="btn ghost sm" onClick={() => setLiveError(null)}>Dismiss</button>
+          </div>
+        )}
+
         {/* top row: cluster + diagnosis | proposed edit */}
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, alignItems: 'start' }}>
           {/* failing cluster */}
           <div className="card">
-            <div className="card-h"><span className="dot risk pulse" /><h3>Failing trace cluster</h3><span className="sub" style={{ marginLeft: 'auto' }}>{P.window}</span></div>
+            <div className="card-h">
+              <span className="dot risk pulse" /><h3>Failing trace cluster</h3>
+              <span className="sub" style={{ marginLeft: 'auto' }}>{lp ? `source: ${lp.source ?? 'agent'}` : P.window}</span>
+            </div>
             <div style={{ padding: 16 }}>
               <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-                <span className="num" style={{ fontSize: 30, fontWeight: 600, color: 'var(--risk)' }}>{P.failingTraces}</span>
-                <span style={{ fontSize: 12, color: 'var(--tx-lo)' }}>weak verdicts · cluster “{P.cluster}”</span>
+                <span className="num" style={{ fontSize: 30, fontWeight: 600, color: 'var(--risk)' }}>{failingTraces ?? '—'}</span>
+                <span style={{ fontSize: 12, color: 'var(--tx-lo)' }}>
+                  {failingTraces === null ? 'run diagnosis to read failing traces from the backend' : `weak verdicts · cluster “${cluster}”`}
+                </span>
               </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 14 }}>
-                {P.evalBreakdown.map((e) => (
-                  <div key={e.k} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <span style={{ fontSize: 11.5, color: 'var(--tx-mid)', width: 120 }}>{e.k}</span>
-                    <div className="meter" style={{ flex: 1 }}><i style={{ width: (e.n / 19 * 100) + '%', background: e.cls === 'risk' ? 'var(--risk)' : 'var(--warn)' }} /></div>
-                    <span className="num" style={{ fontSize: 11, color: e.cls === 'risk' ? '#ff8a86' : '#ffc46b', width: 22, textAlign: 'right' }}>{e.n}</span>
-                  </div>
-                ))}
-              </div>
-              <div style={{ marginTop: 14 }}>
-                <span className="eyebrow">Affected traces</span>
-                <div className="chips" style={{ marginTop: 8 }}>
-                  {P.affected.map((a) => <span key={a} className="badge neu mono" style={{ fontSize: 9.5 }}>{a}</span>)}
+              {!liveMode && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 14 }}>
+                  {P.evalBreakdown.map((e) => (
+                    <div key={e.k} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <span style={{ fontSize: 11.5, color: 'var(--tx-mid)', width: 120 }}>{e.k}</span>
+                      <div className="meter" style={{ flex: 1 }}><i style={{ width: (e.n / 19 * 100) + '%', background: e.cls === 'risk' ? 'var(--risk)' : 'var(--warn)' }} /></div>
+                      <span className="num" style={{ fontSize: 11, color: e.cls === 'risk' ? '#ff8a86' : '#ffc46b', width: 22, textAlign: 'right' }}>{e.n}</span>
+                    </div>
+                  ))}
                 </div>
-              </div>
+              )}
+              {(failingTraces !== null) && (
+                <div style={{ marginTop: 14 }}>
+                  <span className="eyebrow">Affected traces</span>
+                  <div className="chips" style={{ marginTop: 8 }}>
+                    {affected.map((a) => <span key={a} className="badge neu mono" style={{ fontSize: 9.5 }}>{a}</span>)}
+                  </div>
+                </div>
+              )}
 
               {/* diagnosis */}
               <div style={{ marginTop: 16, padding: '14px', borderRadius: 'var(--r-sm)', border: '1px solid ' + (showProposal ? 'var(--px-line)' : 'var(--line)'), background: showProposal ? 'var(--px-soft)' : 'var(--bg-1)', transition: 'all .4s' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <span className="dot px" /><span className="eyebrow" style={{ color: 'var(--px)' }}>Agent diagnosis</span>
                 </div>
-                {phase === 'ready' && <p style={{ fontSize: 12, color: 'var(--tx-lo)', margin: '8px 0 0' }}>Run diagnosis to have the agent read its failing traces through Phoenix MCP and name the pattern.</p>}
-                {phase === 'diagnosing' && <p style={{ fontSize: 12.5, color: 'var(--tx-mid)', margin: '8px 0 0' }} className="pulse">Reading 34 failing traces via Phoenix MCP…</p>}
-                {showProposal && <p className="fade-in" style={{ fontSize: 13, lineHeight: 1.6, color: 'var(--tx-hi)', margin: '8px 0 0' }}>{P.diagnosis}</p>}
+                {phase === 'ready' && (
+                  <p style={{ fontSize: 12, color: 'var(--tx-lo)', margin: '8px 0 0' }}>
+                    {liveMode
+                      ? 'Run diagnosis to have the agent read its failing traces from Phoenix and name the pattern.'
+                      : 'Run diagnosis to simulate the agent reading its failing traces and naming the pattern.'}
+                  </p>
+                )}
+                {phase === 'diagnosing' && (
+                  <p style={{ fontSize: 12.5, color: 'var(--tx-mid)', margin: '8px 0 0' }} className="pulse">
+                    {liveMode ? 'Agent is reading failing traces and running the propose loop…' : 'Reading failing traces (simulated)…'}
+                  </p>
+                )}
+                {showProposal && <p className="fade-in" style={{ fontSize: 13, lineHeight: 1.6, color: 'var(--tx-hi)', margin: '8px 0 0' }}>{diagnosisText}</p>}
               </div>
             </div>
           </div>
 
           {/* proposed bounded edit */}
           <div className="card" style={{ opacity: showProposal ? 1 : 0.5, transition: 'opacity .4s' }}>
-            <div className="card-h"><h3>Proposed bounded edit</h3>{showProposal && <span className="badge px" style={{ marginLeft: 'auto' }}>{P.interventionType}</span>}</div>
+            <div className="card-h"><h3>Proposed bounded edit</h3>{showProposal && <span className="badge px" style={{ marginLeft: 'auto' }}>{interventionType}</span>}</div>
             {!showProposal ? (
               <div style={{ padding: 40, textAlign: 'center', color: 'var(--tx-dim)', fontSize: 12 }}>Awaiting diagnosis…</div>
             ) : (
               <div className="fade-in" style={{ padding: 16 }}>
                 <div className="chips" style={{ marginBottom: 12 }}>
-                  <span className="badge px">✓ {P.interventionType}</span>
-                  {P.interventionAlt.map((a) => <span key={a} className="badge neu">{a}</span>)}
+                  <span className="badge px">✓ {interventionType}</span>
+                  {!lp && P.interventionAlt.map((a) => <span key={a} className="badge neu">{a}</span>)}
                 </div>
-                <DiffView diff={P.diff} />
+                <DiffView diff={diff} />
                 <div style={{ marginTop: 14 }}>
                   <span className="eyebrow">Safety rails</span>
                   <div style={{ marginTop: 6 }}>
-                    {P.rails.map((r) => <RailCheck key={r.k} {...r} />)}
+                    {rails.map((r) => <RailCheck key={r.k} {...r} />)}
                   </div>
                 </div>
               </div>
@@ -205,9 +357,9 @@ export function Lab() {
           <div className="card-h">
             <span className={'dot ' + (phase === 'experimenting' ? 'px pulse' : tested ? 'ok' : 'idle')} />
             <h3>Phoenix experiment</h3>
-            <span className="mono sub">{P.experiment.id} · {P.experiment.cases} cases</span>
-            {tested && <span className="badge ok" style={{ marginLeft: 'auto' }}>complete · {P.experiment.runtime}</span>}
-            {phase === 'experimenting' && <span className="badge px pulse" style={{ marginLeft: 'auto' }}>running…</span>}
+            <span className="mono sub">{expId} · {expCases} cases</span>
+            {tested && <span className="badge ok" style={{ marginLeft: 'auto' }}>complete · {expRuntime}</span>}
+            {phase === 'experimenting' && <span className="badge px pulse" style={{ marginLeft: 'auto' }}>{liveMode ? 'revealing results…' : 'running…'}</span>}
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.2fr', gap: 0 }}>
             {/* baseline vs proposed */}
@@ -215,15 +367,18 @@ export function Lab() {
               <span className="eyebrow">Baseline vs proposed</span>
               <div style={{ marginTop: 14 }}>
                 {phase === 'experimenting'
-                  ? <div style={{ padding: '30px 0', textAlign: 'center', color: 'var(--px)', fontSize: 12 }} className="pulse">Re-scoring {P.experiment.cases} traces against proposed config…</div>
-                  : <ExpCompare metrics={P.experiment.metrics} animate={tested} />}
+                  ? <div style={{ padding: '30px 0', textAlign: 'center', color: 'var(--px)', fontSize: 12 }} className="pulse">{liveMode ? 'Loading experiment results…' : `Re-scoring ${expCases} traces against proposed config…`}</div>
+                  : <ExpCompare metrics={expMetrics} animate={tested} />}
               </div>
             </div>
-            {/* live chart */}
+            {/* chart — illustrative trend narrative, even when the loop is live */}
             <div style={{ padding: 18 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span className="eyebrow">Reason-code quality · live</span>
-                {revealChart && <span className="badge ok fade-in">▲ +18 pts</span>}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                  <span className="eyebrow">Reason-code quality · trend</span>
+                  <SourceTag mode="illustrative" title="Narrative chart — not a measured time series" />
+                </span>
+                {revealChart && <span className="badge ok fade-in">▲ +{rcDelta} pts</span>}
               </div>
               <div style={{ marginTop: 8 }}>
                 <LineChart labels={LAB_CHART.labels} base={LAB_CHART.reasoncode_base} prop={LAB_CHART.reasoncode_prop} revealProp={revealChart} />
@@ -232,24 +387,24 @@ export function Lab() {
           </div>
 
           {/* re-run cases strip */}
-          {['rerunning', 'done'].includes(phase) && (
+          {(['rerunning', 'done'] as Phase[]).includes(phase) && (
             <div className="fade-in" style={{ borderTop: '1px solid var(--line)', padding: 16 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
                 <span className="eyebrow">Re-running previously failed transactions</span>
-                <span className="num" style={{ fontSize: 11, color: 'var(--ok)', marginLeft: 'auto' }}>{rerunN}/{RERUN_CASES.length} passing</span>
+                <span className="num" style={{ fontSize: 11, color: 'var(--ok)', marginLeft: 'auto' }}>{rerunN}/{rerunCases.length} passing</span>
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5,1fr)', gap: 8 }}>
-                {RERUN_CASES.map((c, i) => {
+              <div style={{ display: 'grid', gridTemplateColumns: `repeat(${Math.max(rerunCases.length, 1)},1fr)`, gap: 8 }}>
+                {rerunCases.map((c, i) => {
                   const flipped = i < rerunN;
                   return (
-                    <div key={c.id} className={flipped ? 'flash-ok' : ''} style={{
+                    <div key={c.id + i} className={flipped ? 'flash-ok' : ''} style={{
                       padding: '10px 11px', borderRadius: 'var(--r-sm)',
                       border: '1px solid ' + (flipped ? 'var(--ok-line)' : 'var(--risk-line)'),
                       background: flipped ? 'var(--ok-soft)' : 'var(--risk-soft)', transition: 'all .4s',
                     }}>
                       <div className="mono" style={{ fontSize: 10, color: 'var(--tx-mid)' }}>{c.id}</div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6 }}>
-                        <span className="num" style={{ fontSize: 13, color: flipped ? 'var(--ok)' : '#ff8a86' }}>{((flipped ? c.after : c.before) * 100).toFixed(0)}</span>
+                        <span className="num" style={{ fontSize: 13, color: flipped ? 'var(--ok)' : '#ff8a86' }}>{evalPct(flipped ? c.after : c.before)}</span>
                         <span style={{ fontSize: 10, color: 'var(--tx-dim)' }}>{flipped ? '✓ pass' : '✕ fail'}</span>
                       </div>
                     </div>
@@ -266,26 +421,26 @@ export function Lab() {
         <div style={{ marginRight: 'auto', display: 'flex', alignItems: 'center', gap: 10 }}>
           <span className="dot px pulse" />
           <div>
-            <div style={{ fontSize: 12.5, color: 'var(--tx-hi)' }}>{actionCopy(phase).title}</div>
-            <div style={{ fontSize: 11, color: 'var(--tx-lo)' }}>{actionCopy(phase).sub}</div>
+            <div style={{ fontSize: 12.5, color: 'var(--tx-hi)' }}>{actionCopy(phase, liveMode).title}</div>
+            <div style={{ fontSize: 11, color: 'var(--tx-lo)' }}>{actionCopy(phase, liveMode).sub}</div>
           </div>
         </div>
         {phase === 'ready' && <button className="btn px" onClick={runDiagnosis}>Run agent diagnosis →</button>}
         {phase === 'diagnosing' && <button className="btn px" disabled>Diagnosing…</button>}
-        {phase === 'diagnosed' && <button className="btn px" onClick={runExperiment}>Run Phoenix experiment →</button>}
+        {phase === 'diagnosed' && <button className="btn px" onClick={runExperiment}>{liveMode ? 'Show experiment results →' : 'Run Phoenix experiment →'}</button>}
         {phase === 'experimenting' && <button className="btn px" disabled>Experiment running…</button>}
         {phase === 'tested' && (
           <>
             <button className="btn ghost" onClick={() => openModal({ kind: 'moreeval' })}>Request more eval data</button>
-            <button className="btn danger" onClick={() => setPhase('ready')}>Reject</button>
+            <button className="btn danger" onClick={() => { clearTimers(); opSeq.current += 1; setPhase('ready'); setLiveProposal(null); }}>Reject</button>
             <button className="btn ok" onClick={reviewApprove}>Review &amp; approve change →</button>
           </>
         )}
-        {phase === 'approved' && <button className="btn ok" disabled>Activating version…</button>}
+        {phase === 'approved' && <button className="btn ok" disabled>{liveMode ? 'Applying on backend…' : 'Activating version…'}</button>}
         {phase === 'rerunning' && <button className="btn px" disabled>Re-running failed cases…</button>}
         {phase === 'done' && (
           <>
-            <span className="badge ok" style={{ padding: '7px 12px' }}>All 34 traces now pass · reason-code 78 → 89</span>
+            <span className="badge ok" style={{ padding: '7px 12px' }}>{doneBanner}</span>
             <button className="btn" onClick={rollback}>Rollback</button>
           </>
         )}
@@ -294,16 +449,16 @@ export function Lab() {
   );
 }
 
-function actionCopy(phase: string) {
-  const m: Record<string, { title: string; sub: string }> = {
+function actionCopy(phase: Phase, liveMode: boolean) {
+  const m: Record<Phase, { title: string; sub: string }> = {
     ready:        { title: 'Weak-verdict cluster detected by continuous evals.', sub: 'Step 4 of 9 · agent ready to diagnose the pattern.' },
-    diagnosing:   { title: 'Agent is reading failing traces via Phoenix MCP.', sub: 'Diagnosing the common failure mode…' },
-    diagnosed:    { title: 'Bounded edit proposed with safety rails passing.', sub: 'Step 5 of 9 · run an experiment to prove it before approval.' },
-    experimenting:{ title: 'Phoenix is scoring baseline vs proposed.', sub: 'Step 6 of 9 · no change is live yet.' },
-    tested:       { title: 'Proposed config beats baseline on all three evals.', sub: 'Step 7 of 9 · human approval required to ship.' },
-    approved:     { title: 'Change approved. Bumping policy version.', sub: 'Step 8 of 9 · audit entry written.' },
+    diagnosing:   { title: liveMode ? 'Agent is reading failing traces from Phoenix.' : 'Simulating the agent reading failing traces.', sub: 'Diagnosing the common failure mode…' },
+    diagnosed:    { title: 'Bounded edit proposed with safety rails evaluated.', sub: 'Step 5 of 9 · review the experiment before approval.' },
+    experimenting:{ title: liveMode ? 'Revealing the backend experiment results.' : 'Simulated experiment scoring baseline vs proposed.', sub: 'Step 6 of 9 · no change is live yet.' },
+    tested:       { title: 'Experiment results in — review before shipping.', sub: 'Step 7 of 9 · human approval required to ship.' },
+    approved:     { title: liveMode ? 'Approval sent — backend is applying the version.' : 'Change approved. Bumping policy version (simulated).', sub: 'Step 8 of 9 · audit entry written.' },
     rerunning:    { title: 'Re-running the previously failing transactions.', sub: 'Step 9 of 9 · watch the eval chart climb.' },
-    done:         { title: 'Loop complete. Reason-code quality restored above target.', sub: 'Fully audited · reversible via rollback.' },
+    done:         { title: 'Loop complete. Reason-code quality restored above target.', sub: liveMode ? 'Applied on the live backend · rollback is simulated.' : 'Fully simulated · reversible via rollback.' },
   };
   return m[phase] || m.ready;
 }

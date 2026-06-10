@@ -2,16 +2,26 @@
 /* ============================================================
    FraudLens — live data engine
 
-   A single ticking store (React context) that streams new traces
-   in and drifts the KPIs, so every subscribed surface feels alive.
+   Two contexts, deliberately split so surfaces only re-render on
+   the slice they read:
+     • LiveStreamContext (high-frequency): trace stream rows,
+       Phoenix self-queries, last verdict.
+     • LiveAggContext   (low-frequency-ish): KPIs, eval health,
+       verdict mix, queue, health snapshot.
 
-   Hydration-safe by construction: the provider's initial state is
-   the deterministic seed from lib/data.ts (identical on server and
-   client), and all randomness runs only inside the interval tick,
-   which is started in useEffect — i.e. client-only, after hydration.
+   Honesty model:
+     • Connection state lives in lib/agent-status.ts (no write-once
+       latches). When the backend is live/degraded, the synthetic
+       engine stops fabricating stream rows and stops drifting evals/
+       verdicts/spans — real polls + SSE own them, and surfaces show
+       a LIVE tag. When the backend is lost or off, synthetic drift
+       resumes and every surface it feeds shows a DEMO tag.
+     • Real SSE traces carry REAL latency/span counts (or null,
+       rendered "—"). Nothing is stamped onto a real trace.
 
-   SEAM: nextState() is where a real Arize Phoenix trace feed / ADK
-   agent stream would push instead of synthesising traces locally.
+   Hydration-safe by construction: the providers' initial state is
+   the deterministic seed from lib/data.ts; all randomness runs only
+   inside intervals started in useEffect (client-only, post-mount).
    ============================================================ */
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import {
@@ -19,48 +29,91 @@ import {
   EVALS,
   EVAL_SERIES,
   VERDICTS,
+  TXNS,
+  SYSTEM,
   LIVE_SEED_STREAM,
   LIVE_SEED_MCP,
   LIVE_SEED_KPIHIST,
   LIVE_SEED_HIGHRISK,
 } from "./data";
-import type { LiveState, LiveTrace, McpEntry, VerdictKind } from "./types";
-import { agentEnabled, openTraceStream, getHealth, getTraces, type AgentTrace } from "./agent";
+import type {
+  AgentHealthInfo,
+  AgentRecord,
+  AgentTraceEvent,
+  AgentTxn,
+  DataSource,
+  EvalKey,
+  LiveTrace,
+  McpEntry,
+  PhoenixQuery,
+  QueueItem,
+  SystemStatus,
+  VerdictKind,
+} from "./types";
+import { EVAL_TARGETS } from "./constants";
+import { agentEnabled, openTraceStream, getHealth, getTraces, getQueue, getPhoenixQueries } from "./agent";
+import { getConnectionState, isLiveData, reportHealth, useConnectionState } from "./agent-status";
 
-// when a real agent SSE feed is attached, the synthetic engine stops fabricating
-// stream rows (real investigations fill them) but keeps drifting the KPIs.
-let agentStreamActive = false;
-// when real backend aggregates are polled, the synthetic engine stops drifting the
-// eval scores / verdict counts / span totals — the real numbers own them.
-let agentDataActive = false;
+/* ============================================================
+   state slices
+   ============================================================ */
+export interface LiveStreamState {
+  stream: LiveTrace[];
+  /** Phoenix self-query log rows (real: GET /api/phoenix/queries; demo: synthetic) */
+  queries: McpEntry[];
+  lastVerdict: VerdictKind | null;
+  streamSource: DataSource;
+  queriesSource: DataSource;
+}
 
-function mapAgentTrace(tr: AgentTrace): LiveTrace {
-  // tolerate either {g,p,rc} or {groundedness,policy_fit,reason_code}, or missing
-  const e = (tr.evals || {}) as Record<string, number | undefined>;
-  const g = e.g ?? e.groundedness ?? 0.9;
-  const p = e.p ?? e.policy_fit ?? 0.9;
-  const rc = e.rc ?? e.reason_code ?? 0.9;
+export interface LiveAggState {
+  liveTxn: number;
+  prevented: number;
+  underInv: number;
+  autoCleared: number;
+  spans: number;
+  spansPerMin: number;
+  tracesToday: number;
+  evals: Record<EvalKey, number>;
+  evalSeries: Record<EvalKey, number[]>;
+  verdicts: Record<VerdictKind, number>;
+  kpiHist: { suspicious: number[]; underInv: number[]; prevented: number[]; auto: number[] };
+  highRisk: { c: string; t: string; n: number; amt: number; trend: number[] }[];
+  /** source of evals / verdict mix / span totals */
+  aggSource: DataSource;
+  /** how many real traces back the live aggregates (for honest captions) */
+  traceWindow: number;
+  health: AgentHealthInfo | null;
+  /** real backend queue, or null → consumers fall back to the mock queue */
+  queue: QueueItem[] | null;
+}
+
+/* ---- map a REAL SSE trace frame; null fields stay null, never invented ---- */
+function mapAgentTrace(ev: AgentTraceEvent): LiveTrace {
+  const evals = ev.evals ? { g: ev.evals.g, p: ev.evals.p, rc: ev.evals.rc } : null;
   return {
-    key: (tr.id || "TR") + "-" + Math.random().toString(36).slice(2, 6),
-    id: tr.id || "TR-?",
-    txn: tr.txn || "—",
-    op: tr.op || "investigate · " + (tr.channel || "UPI"),
-    payer: tr.payer || "—",
+    key: ev.id + "-" + Math.random().toString(36).slice(2, 6),
+    id: ev.id,
+    txn: ev.txn,
+    op: ev.op || "investigate · " + (ev.channel || "UPI"),
+    payer: ev.payer || "—",
     payerBank: "",
-    payee: tr.payee || "—",
-    channel: tr.channel || "UPI",
-    amount: tr.amount || 0,
-    verdict: tr.verdict || "allow",
-    latency: 2400,
-    tokens: 9000,
-    spans: 11,
-    evals: { g, p, rc },
-    failing: rc < 0.85,
+    payee: ev.payee || "—",
+    channel: ev.channel || "UPI",
+    amount: ev.amount ?? 0,
+    verdict: ev.verdict,
+    latency: ev.latencyMs,
+    tokens: null, // the contract never reports tokens per trace frame
+    spans: ev.spans,
+    evals,
+    failing: evals ? evals.rc < EVAL_TARGETS.reason_code : false,
     t: 0,
   };
 }
 
-/* ---- synthetic generators (client-only; never called during SSR) ---- */
+/* ============================================================
+   synthetic generators (client-only; never called during SSR)
+   ============================================================ */
 const _payers: [string, string, string][] = [
   ["Rohan Mehta", "okhdfc", "HDFC"], ["Anjali Verma", "oksbi", "SBI"], ["Karthik Iyer", "okhdfc", "HDFC"],
   ["Priya Nair", "okaxis", "Axis"], ["Deepak Shah", "okicici", "ICICI"], ["Sana Khan", "okhdfc", "HDFC"],
@@ -118,12 +171,12 @@ function genTrace(): LiveTrace {
     tokens: Math.round(_rand(6, 12) * 1000),
     spans: Math.round(_rand(8, 13)),
     evals: { g, p, rc },
-    failing: rc < 0.85,
+    failing: rc < EVAL_TARGETS.reason_code,
     t: Date.now(),
   };
 }
 
-const _mcpPool: (() => { call: string; res: string })[] = [
+const _queryPool: (() => { call: string; res: string })[] = [
   () => ({ call: "query_spans(eval.reason_code < 0.85)", res: Math.round(_rand(28, 41)) + " spans" }),
   () => ({ call: "get_trace(" + "TR-" + _hx() + ")", res: _pick([9, 10, 11, 12]) + " spans · " + _rand(2.1, 3.4).toFixed(2) + "s" }),
   () => ({ call: "get_evaluations(cluster: reason-code)", res: "G .9" + Math.round(_rand(0, 4)) + " P .8" + Math.round(_rand(4, 9)) + " R .7" + Math.round(_rand(0, 6)) }),
@@ -132,15 +185,24 @@ const _mcpPool: (() => { call: string; res: string })[] = [
   () => ({ call: "diff_versions(v2.4.0 → v2.4.1)", res: "1 clause Δ" }),
 ];
 
-function genMcp(): McpEntry {
-  const f = _pick(_mcpPool)();
+function genQuery(): McpEntry {
+  const f = _pick(_queryPool)();
   const d = new Date();
   return { key: Math.random().toString(36).slice(2, 9), time: d.toLocaleTimeString("en-IN", { hour12: false }), ...f };
 }
 
-/* ---- deterministic initial state (matches SSR) ---- */
-const initialState: LiveState = {
-  tick: 0,
+/* ============================================================
+   deterministic initial state (matches SSR)
+   ============================================================ */
+const initialStream: LiveStreamState = {
+  stream: LIVE_SEED_STREAM,
+  queries: LIVE_SEED_MCP,
+  lastVerdict: null,
+  streamSource: "demo",
+  queriesSource: "demo",
+};
+
+const initialAgg: LiveAggState = {
   liveTxn: KPI.liveTxn,
   prevented: KPI.prevented,
   underInv: KPI.underInvestigation,
@@ -162,50 +224,46 @@ const initialState: LiveState = {
     auto: [...LIVE_SEED_KPIHIST.auto],
   },
   highRisk: LIVE_SEED_HIGHRISK.map((h) => ({ ...h, trend: [...h.trend] })),
-  stream: LIVE_SEED_STREAM,
-  mcp: LIVE_SEED_MCP,
-  lastVerdict: null,
+  aggSource: "demo",
+  traceWindow: 0,
+  health: null,
+  queue: null,
 };
 
-/* ---- one drift step ---- */
-function nextState(state: LiveState): LiveState {
+/* ============================================================
+   drift steps (demo mode only fabricates; live mode holds)
+   ============================================================ */
+function nextStream(s: LiveStreamState, opts: { liveNow: boolean; tick: number; streamFresh: boolean }): LiveStreamState {
+  // When the backend owns the stream (live, or real frames still arriving),
+  // never fabricate rows — return the slice unchanged: zero re-renders.
+  if (opts.liveNow || opts.streamFresh) return s;
   const nt = genTrace();
-  // real agent traces arrive over SSE; don't fabricate stream rows when attached
-  const newStream = agentStreamActive ? state.stream : [nt, ...state.stream].slice(0, 11);
-  let prevented = state.prevented;
-  const liveTxn = state.liveTxn + Math.round(_rand(-3, 6));
-  if (nt.verdict === "block") prevented += nt.amount;
-  const drift = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v + _rand(-0.6, 0.6)));
-  const evals = {
-    groundedness: +drift(state.evals.groundedness, 89, 93).toFixed(0),
-    policyfit: +drift(state.evals.policyfit, 84, 88).toFixed(0),
-    reasoncode: +drift(state.evals.reasoncode, 76, 80).toFixed(0),
+  return {
+    stream: [nt, ...s.stream].slice(0, 11),
+    queries: opts.tick % 2 === 0 ? [genQuery(), ...s.queries].slice(0, 6) : s.queries,
+    lastVerdict: nt.verdict,
+    streamSource: "demo",
+    queriesSource: opts.tick % 2 === 0 ? "demo" : s.queriesSource,
   };
-  const pushSeries = (arr: number[], v: number) => [...arr.slice(1), v];
-  const evalSeries = {
-    groundedness: pushSeries(state.evalSeries.groundedness, evals.groundedness),
-    policyfit: pushSeries(state.evalSeries.policyfit, evals.policyfit),
-    reasoncode: pushSeries(state.evalSeries.reasoncode, evals.reasoncode),
-  };
-  const mcp = state.tick % 2 === 0 ? [genMcp(), ...state.mcp].slice(0, 6) : state.mcp;
+}
 
-  // ---- command-center operational drift (subtle, on-theme) ----
-  const underInv = Math.max(40_000_000, Math.min(56_000_000, state.underInv + _rand(-700_000, 700_000)));
-  const autoCleared = Math.round(drift(state.autoCleared, 90.6, 92.2) * 10) / 10;
-  const verdicts: Record<VerdictKind, number> = {
-    allow: state.verdicts.allow + Math.round(_rand(2, 7)),
-    stepup: state.verdicts.stepup + Math.round(_rand(0, 2)),
-    hold: state.verdicts.hold + (nt.verdict === "hold" ? 1 : Math.round(_rand(0, 0.6))),
-    block: state.verdicts.block + (nt.verdict === "block" ? 1 : Math.round(_rand(0, 0.3))),
-  };
+function nextAgg(a: LiveAggState, liveNow: boolean): LiveAggState {
+  const drift = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v + _rand(-0.6, 0.6)));
   const pushN = (arr: number[], v: number) => [...arr.slice(1), v];
+
+  // ---- always-demo operational KPIs (no contract backing; labeled DEMO in the UI) ----
+  const liveTxn = a.liveTxn + Math.round(_rand(-3, 6));
+  const blocked = Math.random() < 0.04;
+  const prevented = blocked ? a.prevented + Math.round(_rand(40_000, 600_000)) : a.prevented;
+  const underInv = Math.max(40_000_000, Math.min(56_000_000, a.underInv + _rand(-700_000, 700_000)));
+  const autoCleared = Math.round(drift(a.autoCleared, 90.6, 92.2) * 10) / 10;
   const kpiHist = {
-    suspicious: pushN(state.kpiHist.suspicious, liveTxn),
-    underInv: pushN(state.kpiHist.underInv, underInv),
-    prevented: pushN(state.kpiHist.prevented, prevented),
-    auto: pushN(state.kpiHist.auto, autoCleared),
+    suspicious: pushN(a.kpiHist.suspicious, liveTxn),
+    underInv: pushN(a.kpiHist.underInv, underInv),
+    prevented: pushN(a.kpiHist.prevented, prevented),
+    auto: pushN(a.kpiHist.auto, autoCleared),
   };
-  const highRisk = state.highRisk.map((h) => {
+  const highRisk = a.highRisk.map((h) => {
     const last = h.trend[h.trend.length - 1];
     return {
       ...h,
@@ -214,89 +272,236 @@ function nextState(state: LiveState): LiveState {
     };
   });
 
+  if (liveNow) {
+    // evals / verdicts / spans / tracesToday are backend-owned — held here.
+    return { ...a, liveTxn, prevented, underInv, autoCleared, kpiHist, highRisk, spansPerMin: Math.round(drift(a.spansPerMin, 360, 470)) };
+  }
+
+  // ---- demo drift for the surfaces a live backend would own ----
+  const evals = {
+    groundedness: +drift(a.evals.groundedness, 89, 93).toFixed(0),
+    policyfit: +drift(a.evals.policyfit, 84, 88).toFixed(0),
+    reasoncode: +drift(a.evals.reasoncode, 76, 80).toFixed(0),
+  };
+  const evalSeries = {
+    groundedness: pushN(a.evalSeries.groundedness, evals.groundedness),
+    policyfit: pushN(a.evalSeries.policyfit, evals.policyfit),
+    reasoncode: pushN(a.evalSeries.reasoncode, evals.reasoncode),
+  };
+  const verdicts: Record<VerdictKind, number> = {
+    allow: a.verdicts.allow + Math.round(_rand(2, 7)),
+    stepup: a.verdicts.stepup + Math.round(_rand(0, 2)),
+    hold: a.verdicts.hold + Math.round(_rand(0, 0.6)),
+    block: a.verdicts.block + (blocked ? 1 : 0),
+  };
   return {
-    ...state,
-    tick: state.tick + 1,
+    ...a,
     liveTxn,
     prevented,
     underInv,
     autoCleared,
-    // backend-owned when real data is polled; synthetic otherwise
-    spans: agentDataActive ? state.spans : state.spans + Math.round(_rand(60, 140)),
-    spansPerMin: Math.round(drift(state.spansPerMin, 360, 470)),
-    tracesToday: agentDataActive ? state.tracesToday : state.tracesToday + 1,
-    evals: agentDataActive ? state.evals : evals,
-    evalSeries: agentDataActive ? state.evalSeries : evalSeries,
-    verdicts: agentDataActive ? state.verdicts : verdicts,
     kpiHist,
     highRisk,
-    stream: newStream,
-    mcp,
-    lastVerdict: nt.verdict,
+    spans: a.spans + Math.round(_rand(60, 140)),
+    spansPerMin: Math.round(drift(a.spansPerMin, 360, 470)),
+    tracesToday: a.tracesToday + 1,
+    evals,
+    evalSeries,
+    verdicts,
+    aggSource: "demo",
+    traceWindow: 0,
   };
 }
 
-/* ---- provider + hook ---- */
-const LiveContext = createContext<LiveState>(initialState);
+/* ============================================================
+   poll merge — allocates new state ONLY when something changed
+   ============================================================ */
+function toQueueItem(t: AgentTxn): QueueItem {
+  return {
+    id: t.id,
+    amount: t.amount,
+    channel: t.channel,
+    payeeName: t.payee,
+    score: null,
+    verdict: null,
+    sla: null,
+    ago: null,
+    status: "queue",
+  };
+}
+
+function sameHealth(a: AgentHealthInfo | null, b: AgentHealthInfo): boolean {
+  return (
+    !!a &&
+    a.mode === b.mode &&
+    a.degraded === b.degraded &&
+    a.phoenix === b.phoenix &&
+    a.endpoint === b.endpoint &&
+    a.project === b.project &&
+    a.exportErrors === b.exportErrors &&
+    a.policyVersion === b.policyVersion
+  );
+}
+
+function mergeAgg(
+  a: LiveAggState,
+  h: Awaited<ReturnType<typeof getHealth>>,
+  traces: AgentRecord[] | null,
+  queue: AgentTxn[] | null,
+): LiveAggState {
+  let changed = false;
+  const n: LiveAggState = { ...a };
+
+  if (h) {
+    const info: AgentHealthInfo = {
+      mode: h.mode,
+      degraded: h.degraded,
+      phoenix: h.tracing.phoenix,
+      endpoint: h.tracing.endpoint,
+      project: h.tracing.project,
+      exportErrors: h.tracing.export_errors,
+      policyVersion: h.policy_version,
+    };
+    if (!sameHealth(a.health, info)) {
+      n.health = info;
+      changed = true;
+    }
+    if (h.tracing.spans > 0 && h.tracing.spans !== a.spans) {
+      n.spans = h.tracing.spans;
+      changed = true;
+    }
+    if (h.investigations !== a.tracesToday) {
+      n.tracesToday = h.investigations;
+      changed = true;
+    }
+  }
+
+  if (traces && traces.length) {
+    const avg = (k: "groundedness" | "policy_fit" | "reason_code") =>
+      traces.reduce((acc, t) => acc + t.evals[k], 0) / traces.length;
+    const evals = {
+      groundedness: Math.round(avg("groundedness") * 100),
+      policyfit: Math.round(avg("policy_fit") * 100),
+      reasoncode: Math.round(avg("reason_code") * 100),
+    };
+    const vc: Record<VerdictKind, number> = { allow: 0, stepup: 0, hold: 0, block: 0 };
+    for (const t of traces) vc[t.verdict.verdict] += 1;
+    const evalChanged =
+      evals.groundedness !== a.evals.groundedness ||
+      evals.policyfit !== a.evals.policyfit ||
+      evals.reasoncode !== a.evals.reasoncode;
+    if (evalChanged) {
+      n.evals = evals;
+      n.evalSeries = {
+        groundedness: [...a.evalSeries.groundedness.slice(1), evals.groundedness],
+        policyfit: [...a.evalSeries.policyfit.slice(1), evals.policyfit],
+        reasoncode: [...a.evalSeries.reasoncode.slice(1), evals.reasoncode],
+      };
+      changed = true;
+    }
+    if (
+      vc.allow !== a.verdicts.allow ||
+      vc.stepup !== a.verdicts.stepup ||
+      vc.hold !== a.verdicts.hold ||
+      vc.block !== a.verdicts.block
+    ) {
+      n.verdicts = vc;
+      changed = true;
+    }
+    if (a.traceWindow !== traces.length || a.aggSource !== "agent") {
+      n.traceWindow = traces.length;
+      n.aggSource = "agent";
+      changed = true;
+    }
+  }
+
+  if (queue) {
+    const q = queue.map(toQueueItem);
+    const prev = a.queue;
+    const same =
+      prev !== null && prev.length === q.length && prev.every((p, i) => p.id === q[i].id && p.amount === q[i].amount);
+    if (!same) {
+      n.queue = q;
+      changed = true;
+    }
+  }
+
+  return changed ? n : a;
+}
+
+function mergeQueries(s: LiveStreamState, queries: PhoenixQuery[]): LiveStreamState {
+  const mapped: McpEntry[] = queries.slice(0, 6).map((q, i) => ({
+    key: q.at + "-" + i,
+    time: new Date(q.at).toLocaleTimeString("en-IN", { hour12: false }),
+    call: q.query,
+    res: q.result + (q.source ? " · " + q.source : ""),
+  }));
+  const same =
+    s.queriesSource === "agent" &&
+    s.queries.length === mapped.length &&
+    s.queries.every((p, i) => p.key === mapped[i].key);
+  if (same) return s;
+  return { ...s, queries: mapped, queriesSource: "agent" };
+}
+
+/* ============================================================
+   providers + hooks
+   ============================================================ */
+const LiveStreamContext = createContext<LiveStreamState>(initialStream);
+const LiveAggContext = createContext<LiveAggState>(initialAgg);
 
 export function LiveProvider({ children }: { children: React.ReactNode }) {
-  const [state, setState] = useState<LiveState>(initialState);
+  const [stream, setStream] = useState<LiveStreamState>(initialStream);
+  const [agg, setAgg] = useState<LiveAggState>(initialAgg);
+  const tickRef = useRef(0);
+  const lastFrameAt = useRef(0);
+
+  // drift tick — fabricates only when the backend does not own a surface
   useEffect(() => {
-    const id = setInterval(() => setState((s) => nextState(s)), 2200);
+    const id = setInterval(() => {
+      const liveNow = isLiveData(getConnectionState());
+      const tick = ++tickRef.current;
+      const streamFresh = Date.now() - lastFrameAt.current < 7000;
+      setStream((s) => nextStream(s, { liveNow, tick, streamFresh }));
+      setAgg((a) => nextAgg(a, liveNow));
+    }, 2200);
     return () => clearInterval(id);
   }, []);
-  // optional: stream REAL agent investigations into the feed (gated on NEXT_PUBLIC_AGENT_URL)
+
+  // REAL agent investigations over SSE (gated on NEXT_PUBLIC_AGENT_URL)
   useEffect(() => {
     if (!agentEnabled()) return;
-    const close = openTraceStream((tr) => {
-      agentStreamActive = true;
-      setState((s) => ({
+    return openTraceStream((ev) => {
+      lastFrameAt.current = Date.now();
+      setStream((s) => ({
         ...s,
-        stream: [mapAgentTrace(tr), ...s.stream].slice(0, 11),
-        tracesToday: s.tracesToday + 1,
-        spans: s.spans + 11,
-        lastVerdict: tr.verdict,
+        stream: [mapAgentTrace(ev), ...s.stream].slice(0, 11),
+        streamSource: "agent",
+        lastVerdict: ev.verdict,
       }));
     });
-    return close;
   }, []);
-  // optional: poll REAL backend aggregates → eval health, verdict mix, span totals
-  // become real and move as the agent investigates + self-improves.
+
+  // poll REAL backend aggregates → health (drives the connection state
+  // machine), eval health, verdict mix, span totals, queue, self-queries.
   useEffect(() => {
     if (!agentEnabled()) return;
     let stop = false;
+    let cycle = 0;
     const poll = async () => {
-      const [h, traces] = await Promise.all([getHealth(), getTraces(80)]);
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const slow = cycle % 3 === 0; // queue + self-queries every 3rd cycle (~9s)
+      cycle += 1;
+      const [h, traces, queue, queries] = await Promise.all([
+        getHealth(),
+        getTraces(80),
+        slow ? getQueue() : Promise.resolve(null),
+        slow ? getPhoenixQueries(8) : Promise.resolve(null),
+      ]);
+      reportHealth(h);
       if (stop) return;
-      setState((s) => {
-        const n = { ...s };
-        if (h) {
-          agentDataActive = true;
-          if (h.tracing?.spans) n.spans = h.tracing.spans;
-          if (typeof h.investigations === "number") n.tracesToday = h.investigations;
-        }
-        if (traces && traces.length) {
-          agentDataActive = true;
-          const avg = (k: "groundedness" | "policy_fit" | "reason_code") =>
-            traces.reduce((a, t) => a + (t.evals?.[k] ?? 0), 0) / traces.length;
-          const g = Math.round(avg("groundedness") * 100);
-          const p = Math.round(avg("policy_fit") * 100);
-          const rc = Math.round(avg("reason_code") * 100);
-          n.evals = { groundedness: g, policyfit: p, reasoncode: rc };
-          n.evalSeries = {
-            groundedness: [...s.evalSeries.groundedness.slice(1), g],
-            policyfit: [...s.evalSeries.policyfit.slice(1), p],
-            reasoncode: [...s.evalSeries.reasoncode.slice(1), rc],
-          };
-          const vc: Record<VerdictKind, number> = { allow: 0, stepup: 0, hold: 0, block: 0 };
-          for (const t of traces) {
-            const v = t.verdict?.verdict;
-            if (v && v in vc) vc[v] += 1;
-          }
-          n.verdicts = vc;
-        }
-        return n;
-      });
+      setAgg((a) => mergeAgg(a, h, traces, queue));
+      if (queries && queries.length) setStream((s) => mergeQueries(s, queries));
     };
     poll();
     const id = setInterval(poll, 3000);
@@ -305,11 +510,64 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       clearInterval(id);
     };
   }, []);
-  return <LiveContext.Provider value={state}>{children}</LiveContext.Provider>;
+
+  return (
+    <LiveAggContext.Provider value={agg}>
+      <LiveStreamContext.Provider value={stream}>{children}</LiveStreamContext.Provider>
+    </LiveAggContext.Provider>
+  );
 }
 
-export function useLive(): LiveState {
-  return useContext(LiveContext);
+/** High-frequency slice: trace stream + self-queries. */
+export function useLiveStream(): LiveStreamState {
+  return useContext(LiveStreamContext);
+}
+
+/** Aggregate slice: KPIs, eval health, verdict mix, health, queue. */
+export function useLiveAgg(): LiveAggState {
+  return useContext(LiveAggContext);
+}
+
+/* ---- demo queue derived once from the mock txns ---- */
+const DEMO_QUEUE: QueueItem[] = TXNS.map((t) => ({
+  id: t.id,
+  amount: t.amount,
+  channel: t.channel,
+  payeeName: t.payee.name,
+  score: t.score,
+  verdict: t.verdict,
+  sla: t.sla,
+  ago: t.ago,
+  status: t.status,
+}));
+
+/** Review queue: real backend queue when live, mock queue otherwise.
+ *  One source for the Investigation rail, CommandCenter table and NavRail badge. */
+export function useQueue(): { items: QueueItem[]; source: DataSource } {
+  const agg = useLiveAgg();
+  const conn = useConnectionState();
+  if (isLiveData(conn) && agg.queue) return { items: agg.queue, source: "agent" };
+  return { items: DEMO_QUEUE, source: "demo" };
+}
+
+/** System pills: derived from the real health snapshot when live, mock otherwise. */
+export function useSystemPills(): { pills: SystemStatus[]; source: DataSource } {
+  const agg = useLiveAgg();
+  const conn = useConnectionState();
+  if (isLiveData(conn) && agg.health) {
+    const h = agg.health;
+    return {
+      source: "agent",
+      pills: [
+        { id: "tracing", k: "Tracing", detail: "OpenInference", state: h.phoenix ? "ok" : "warn", note: "Ingesting" },
+        { id: "evals", k: "Evals", detail: "LLM-as-judge", state: "ok", note: "Live" },
+        { id: "phoenix", k: "Phoenix", detail: h.project, state: h.phoenix ? "ok" : "warn", note: h.phoenix ? "Connected" : "Exporter off" },
+        { id: "agent", k: "ADK Agent", detail: h.mode, state: h.degraded ? "warn" : "ok", note: h.degraded ? "Degraded · fallback" : "Online" },
+        { id: "policy", k: "Policy", detail: "policy.yaml", state: "ok", note: h.policyVersion },
+      ],
+    };
+  }
+  return { pills: SYSTEM, source: "demo" };
 }
 
 /* ---- smoothly tweened number ---- */

@@ -1,17 +1,29 @@
 "use client";
 /* ============================================================
    Screen 4 — Governance & compliance dashboard
+   Eval numbers come from the shared live state (real when the
+   agent is attached); purely illustrative panels (fairness
+   slices, DPDP table) are tagged as such instead of pretending
+   to be live.
    ============================================================ */
 import { GOV, AUDIT } from "@/lib/data";
 import { useGo, useModal } from "@/lib/app-context";
-import { Status, EvalBadge } from "@/components/ui";
+import { useLiveAgg } from "@/lib/live";
+import { isLiveData, useConnectionState } from "@/lib/agent-status";
+import { EVAL_TARGETS_PCT } from "@/lib/constants";
+import { Status, EvalBadge, SourceTag } from "@/components/ui";
 import type { AuditEntry, StatusState } from "@/lib/types";
 
 export function Governance() {
   const go = useGo();
   const { openModal } = useModal();
+  const agg = useLiveAgg();
+  const conn = useConnectionState();
+  const live = isLiveData(conn);
   const G = GOV;
   const sc = (s: StatusState) => s === 'ok' ? 'var(--ok)' : s === 'warn' ? 'var(--warn)' : 'var(--risk)';
+  const policyVersion = live && agg.health ? agg.health.policyVersion : G.policyVersion;
+  const dpdpClean = G.dpdp.filter((d) => d.state === 'ok').length;
 
   return (
     <div style={{ padding: 22, display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -29,7 +41,7 @@ export function Governance() {
       {/* compliance status strip */}
       <div className="card" style={{ display: 'grid', gridTemplateColumns: 'repeat(5,1fr)', gap: 0 }}>
         {[
-          { k: 'Active policy', v: G.policyVersion, s: 'ok', d: G.policyActiveSince },
+          { k: 'Active policy', v: policyVersion, s: 'ok', d: live ? 'from /healthz' : G.policyActiveSince },
           { k: 'Audit chain', v: G.auditChain.verified ? 'Verified' : 'Broken', s: G.auditChain.state, d: G.auditChain.entries.toLocaleString('en-IN') + ' entries' },
           { k: 'RBI reporting', v: G.rbiReady.pct + '% ready', s: G.rbiReady.state, d: 'FMR-1 export' },
           { k: 'DPDP binding', v: 'Bound', s: 'ok', d: 'purpose-tagged' },
@@ -44,9 +56,12 @@ export function Governance() {
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, alignItems: 'start' }}>
-        {/* fairness slices */}
+        {/* fairness slices — illustrative narrative, no live data path */}
         <div className="card">
-          <div className="card-h"><h3>Fairness slices</h3><span className="sub">false-positive rate by cohort</span></div>
+          <div className="card-h">
+            <h3>Fairness slices</h3><span className="sub">false-positive rate by cohort</span>
+            <span style={{ marginLeft: 'auto' }}><SourceTag mode="illustrative" /></span>
+          </div>
           <div style={{ padding: '6px 16px 14px' }}>
             {G.fairness.map((f) => (
               <div key={f.slice} style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '10px 0', borderBottom: '1px solid var(--line-soft)' }}>
@@ -75,7 +90,7 @@ export function Governance() {
             </div>
           </div>
           <div className="card">
-            <div className="card-h"><h3>Drift indicators</h3><span className="sub">vs validation baseline</span></div>
+            <div className="card-h"><h3>Drift indicators</h3><span className="sub">vs validation baseline</span><span style={{ marginLeft: 'auto' }}><SourceTag mode="illustrative" /></span></div>
             <div style={{ padding: '6px 16px 14px' }}>
               {G.drift.map((d) => (
                 <div key={d.k} className="kv">
@@ -89,9 +104,15 @@ export function Governance() {
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, alignItems: 'start' }}>
-        {/* DPDP */}
+        {/* DPDP — illustrative narrative table */}
         <div className="card">
-          <div className="card-h"><h3>DPDP purpose-binding</h3><span className="badge ok" style={{ marginLeft: 'auto' }}>3/4 clean</span></div>
+          <div className="card-h">
+            <h3>DPDP purpose-binding</h3>
+            <span style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <SourceTag mode="illustrative" />
+              <span className={'badge ' + (dpdpClean === G.dpdp.length ? 'ok' : 'warn')}>{dpdpClean}/{G.dpdp.length} clean</span>
+            </span>
+          </div>
           <div style={{ padding: '6px 16px 14px' }}>
             {G.dpdp.map((d) => (
               <div key={d.k} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '9px 0', borderBottom: '1px solid var(--line-soft)' }}>
@@ -106,12 +127,17 @@ export function Governance() {
         {/* exceptions + reason-code quality */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div className="card">
-            <div className="card-h"><h3>Customer reason-code quality</h3><span className="sub">EN + HI</span></div>
+            <div className="card-h">
+              <h3>Customer reason-code quality</h3><span className="sub">EN + HI</span>
+              <span style={{ marginLeft: 'auto' }}><SourceTag mode={agg.aggSource === 'agent' ? 'live' : 'demo'} /></span>
+            </div>
             <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <EvalBadge label="Groundedness" v={91} target={90} />
-              <EvalBadge label="Policy-fit" v={86} target={90} />
-              <EvalBadge label="Reason-code" v={78} target={85} />
-              <div style={{ fontSize: 11, color: 'var(--px)', marginTop: 2 }}>↑ Reason-code +18 pts pending in IMP-0042 (Self-Improvement Lab).</div>
+              <EvalBadge label="Groundedness" v={agg.evals.groundedness} target={EVAL_TARGETS_PCT.groundedness} />
+              <EvalBadge label="Policy-fit" v={agg.evals.policyfit} target={EVAL_TARGETS_PCT.policyfit} />
+              <EvalBadge label="Reason-code" v={agg.evals.reasoncode} target={EVAL_TARGETS_PCT.reasoncode} />
+              {agg.evals.reasoncode < EVAL_TARGETS_PCT.reasoncode && (
+                <div style={{ fontSize: 11, color: 'var(--px)', marginTop: 2 }}>↑ Reason-code below target — improvement loop available in the Self-Improvement Lab.</div>
+              )}
             </div>
           </div>
           <div className="card">
@@ -131,7 +157,13 @@ export function Governance() {
 
       {/* audit log timeline */}
       <div className="card">
-        <div className="card-h"><h3>Audit-log chain</h3><span className="mono sub">hash-linked · {GOV.auditChain.lastHash}</span><button className="btn ghost sm" onClick={() => openModal({ kind: 'export' })} style={{ marginLeft: 'auto' }}>Export →</button></div>
+        <div className="card-h">
+          <h3>Audit-log chain</h3><span className="mono sub">hash-linked · {GOV.auditChain.lastHash}</span>
+          <span style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <SourceTag mode="illustrative" />
+            <button className="btn ghost sm" onClick={() => openModal({ kind: 'export' })}>Export →</button>
+          </span>
+        </div>
         <div style={{ padding: 16 }}>
           <AuditTimeline items={AUDIT} />
         </div>

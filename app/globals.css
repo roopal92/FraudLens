@@ -216,6 +216,22 @@ table.t tr.sel td { color: var(--tx-hi); }
 /* focus ring */
 :focus-visible { outline: 2px solid var(--ac-line); outline-offset: 1px; }
 
+/* keyboard-focusable interactive non-button elements (role="button" pattern) */
+.focusable { cursor: pointer; }
+.focusable:focus-visible { outline: 2px solid var(--ac-line); outline-offset: 1px; border-radius: 4px; }
+
+/* nav rail hover (replaces JS style mutation) */
+.nav-item:hover:not(.on) { background: var(--bg-2) !important; }
+
+/* route-loading shimmer */
+.shimmer {
+  background: linear-gradient(100deg, var(--bg-2) 40%, var(--bg-3) 50%, var(--bg-2) 60%);
+  background-size: 200% 100%;
+  animation: shimmer 1.4s ease infinite;
+  border-radius: var(--r-sm);
+}
+@keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+
 /* fade-in util */
 .fade-in { animation: fadeIn .4s ease both; }
 @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }

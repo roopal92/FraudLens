@@ -1,13 +1,14 @@
 "use client";
 /* ============================================================
    FraudLens — app-level client state
-   Replaces the prototype's App-held `modal`/`selTxn` state and
-   the `go(route, txn)` helper. Routing is real (Next router);
-   selection + modal are shared via context across route segments.
+   Split contexts so unrelated consumers don't re-render:
+     • AppCtx        modal + selection (memoized value)
+     • ToastApiCtx   stable pushToast fn (never changes identity)
+     • ToastListCtx  the toast list (read only by ToastHost)
    ============================================================ */
-import { createContext, useCallback, useContext, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import type { Proposal, PolicyCite } from "./types";
+import type { AgentProposal, PolicyCite, Proposal, Trace } from "./types";
 
 export interface Toast {
   id: number;
@@ -21,60 +22,67 @@ export type ModalPayload =
       action: "approve" | "override" | "escalate" | "evidence" | "fp";
       label: string;
       txn: string;
+      /** true when the decision will be persisted via POST /api/decisions */
+      live: boolean;
       onConfirm?: () => void;
     }
-  | { kind: "approval"; proposal?: Proposal; onConfirm?: () => void }
-  | { kind: "rollback"; onConfirm?: () => void }
-  | { kind: "policy"; cite: PolicyCite }
+  | { kind: "approval"; proposal?: Proposal; agentProposal?: AgentProposal; onConfirm?: () => void }
+  | { kind: "rollback"; simulated?: boolean; onConfirm?: () => void }
+  | { kind: "policy"; cite: PolicyCite; body?: string; traceId?: string }
   | { kind: "export" }
   | { kind: "moreeval" }
   | { kind: "modelcard" }
-  | { kind: "trace_raw" }
+  | { kind: "trace_raw"; trace?: Trace }
   | { kind: "difffull" };
 
-interface AppCtx {
+interface AppCtxShape {
   modal: ModalPayload | null;
   openModal: (m: ModalPayload) => void;
   closeModal: () => void;
   selTxn: string;
   setSelTxn: (id: string) => void;
-  toasts: Toast[];
-  pushToast: (msg: string, tone?: Toast["tone"]) => void;
 }
 
-const Ctx = createContext<AppCtx | null>(null);
+const AppCtx = createContext<AppCtxShape | null>(null);
+const ToastApiCtx = createContext<((msg: string, tone?: Toast["tone"]) => void) | null>(null);
+const ToastListCtx = createContext<Toast[]>([]);
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [modal, setModal] = useState<ModalPayload | null>(null);
   const [selTxn, setSelTxn] = useState("TXN-9F3A21");
   const [toasts, setToasts] = useState<Toast[]>([]);
   const seq = useRef(0);
+  const timeouts = useRef<ReturnType<typeof setTimeout>[]>([]);
 
   const pushToast = useCallback((msg: string, tone: Toast["tone"] = "ok") => {
     const id = (seq.current += 1);
     setToasts((t) => [...t, { id, msg, tone }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3400);
+    timeouts.current.push(setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3400));
   }, []);
 
+  useEffect(() => {
+    const pending = timeouts.current;
+    return () => pending.forEach(clearTimeout);
+  }, []);
+
+  const openModal = useCallback((m: ModalPayload) => setModal(m), []);
+  const closeModal = useCallback(() => setModal(null), []);
+  const appValue = useMemo<AppCtxShape>(
+    () => ({ modal, openModal, closeModal, selTxn, setSelTxn }),
+    [modal, openModal, closeModal, selTxn],
+  );
+
   return (
-    <Ctx.Provider
-      value={{
-        modal,
-        openModal: (m) => setModal(m),
-        closeModal: () => setModal(null),
-        selTxn,
-        setSelTxn,
-        toasts,
-        pushToast,
-      }}
-    >
-      {children}
-    </Ctx.Provider>
+    <AppCtx.Provider value={appValue}>
+      <ToastApiCtx.Provider value={pushToast}>
+        <ToastListCtx.Provider value={toasts}>{children}</ToastListCtx.Provider>
+      </ToastApiCtx.Provider>
+    </AppCtx.Provider>
   );
 }
 
-function useApp(): AppCtx {
-  const c = useContext(Ctx);
+function useApp(): AppCtxShape {
+  const c = useContext(AppCtx);
   if (!c) throw new Error("useApp must be used within <AppProvider>");
   return c;
 }
@@ -91,13 +99,14 @@ export function useSelection() {
 
 /** Transient action feedback. `pushToast(msg, tone)` from any client component. */
 export function useToast() {
-  return useApp().pushToast;
+  const push = useContext(ToastApiCtx);
+  if (!push) throw new Error("useToast must be used within <AppProvider>");
+  return push;
 }
 
 /** For the toast host only. */
 export function useToasts() {
-  const { toasts } = useApp();
-  return { toasts };
+  return { toasts: useContext(ToastListCtx) };
 }
 
 /** The prototype's `go(route, txn)` — navigate, optionally pre-selecting a txn. */

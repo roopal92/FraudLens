@@ -6,6 +6,8 @@
    ============================================================ */
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { ANALYST } from "@/lib/data";
+import { useQueue } from "@/lib/live";
 
 interface NavItem {
   path: string;
@@ -29,6 +31,9 @@ const GROUPS = ["Operate", "Observe", "Improve", "Assure"];
 
 export function NavRail() {
   const pathname = usePathname();
+  // queue badge from the same queue source the screens use (live or mock)
+  const { items: queueItems } = useQueue();
+  const queueCount = queueItems.filter((q) => q.status === "queue").length;
   return (
     <div
       style={{
@@ -86,6 +91,7 @@ export function NavRail() {
                 <Link
                   key={n.k}
                   href={n.path}
+                  className={"nav-item focusable" + (on ? " on" : "")}
                   style={{
                     width: "100%",
                     display: "flex",
@@ -104,12 +110,6 @@ export function NavRail() {
                     textDecoration: "none",
                     transition: "background .12s",
                   }}
-                  onMouseEnter={(e) => {
-                    if (!on) e.currentTarget.style.background = "var(--bg-2)";
-                  }}
-                  onMouseLeave={(e) => {
-                    if (!on) e.currentTarget.style.background = "transparent";
-                  }}
                 >
                   <span
                     style={{
@@ -126,7 +126,7 @@ export function NavRail() {
                   {n.k === "phoenix" && <span className="dot ok pulse" style={{ width: 6, height: 6 }} />}
                   {n.k === "investigation" && (
                     <span className="badge warn" style={{ fontSize: 8.5, padding: "1px 5px" }}>
-                      23
+                      {queueCount}
                     </span>
                   )}
                 </Link>
@@ -136,8 +136,8 @@ export function NavRail() {
         ))}
       </div>
 
-      {/* analyst footer */}
-      <div style={{ padding: 12, borderTop: "1px solid var(--line)" }}>
+      {/* analyst footer — fixed demo persona (no auth/session in this cockpit) */}
+      <div style={{ padding: 12, borderTop: "1px solid var(--line)" }} title="Demo identity — no authentication is wired">
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <div
             style={{
@@ -152,11 +152,14 @@ export function NavRail() {
               flex: "none",
             }}
           >
-            SP
+            {ANALYST.initials}
           </div>
           <div style={{ minWidth: 0 }}>
-            <div style={{ fontSize: 12, color: "var(--tx-hi)" }}>S. Pillai</div>
-            <div style={{ fontSize: 10, color: "var(--tx-dim)" }}>Fraud Analyst · L2</div>
+            <div style={{ fontSize: 12, color: "var(--tx-hi)" }}>{ANALYST.name}</div>
+            <div style={{ fontSize: 10, color: "var(--tx-dim)" }}>
+              {ANALYST.role}
+              {ANALYST.demo ? " · demo" : ""}
+            </div>
           </div>
         </div>
       </div>

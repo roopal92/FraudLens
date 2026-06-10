@@ -1,14 +1,27 @@
 /* ============================================================
    FraudLens — shared domain types
-   These mirror the mock data layer (lib/data.ts). When a real
-   Arize Phoenix / OpenInference feed and Google ADK agent are
-   wired in, these are the contracts the live store must satisfy.
+   Two families live here:
+   1. Cockpit/mock types (Txn, Trace, Graph, …) used by the demo
+      data layer in lib/data.ts and by every screen.
+   2. Agent contract types (Agent*, InvestigationDetail, PolicyInfo,
+      DecisionRecord, PhoenixQuery, …) that mirror the backend API
+      contract exactly. lib/agent.ts validates every payload into
+      these shapes at runtime — no blind casts.
    ============================================================ */
 
 export type VerdictKind = "allow" | "stepup" | "hold" | "block";
 export type StatusState = "ok" | "warn" | "risk";
 export type SignalClass = "risk" | "warn" | "ok";
-export type SpanKind = "CHAIN" | "TOOL" | "RETRIEVER" | "LLM";
+
+/**
+ * OpenInference span kinds. The known union covers everything the backend
+ * emits (AGENT included); the `(string & {})` tail means an unknown kind
+ * coming off the wire renders with a fallback style instead of crashing.
+ */
+export type SpanKind = "AGENT" | "LLM" | "CHAIN" | "TOOL" | "RETRIEVER" | (string & {});
+
+/** Where a surface's data comes from. "agent" = real backend, "demo" = synthetic. */
+export type DataSource = "agent" | "demo";
 
 export interface Party {
   name: string;
@@ -28,7 +41,7 @@ export interface SimilarCase {
   id: string;
   match: number;
   outcome: string;
-  amt: number;
+  amt?: number;
 }
 
 export interface PolicyCite {
@@ -89,12 +102,13 @@ export interface TraceEval {
   note?: string;
 }
 
+/** Trace detail. totals are null when unknown (real backend traces never fabricate them). */
 export interface Trace {
   id: string;
   txn: string;
-  totalMs: number;
-  tokens: number;
-  cost: number;
+  totalMs: number | null;
+  tokens: number | null;
+  cost: number | null;
   spans: Span[];
   evals: TraceEval[];
 }
@@ -130,6 +144,7 @@ export interface ExpMetric {
   target: number;
 }
 
+/** The DEMO proposal shape used by the scripted Lab loop (lib/data.ts). */
 export interface Proposal {
   id: string;
   window: string;
@@ -160,6 +175,7 @@ export interface EvalStat {
 export type EvalKey = "groundedness" | "policyfit" | "reasoncode";
 
 export interface SystemStatus {
+  id: string;
   k: string;
   detail: string;
   state: StatusState;
@@ -216,7 +232,15 @@ export interface ProposalRecent {
   when: string;
 }
 
-/* ---- live data engine ---- */
+/* ============================================================
+   live data engine
+   ============================================================ */
+
+/**
+ * A row in the live trace stream. For REAL backend traces, latency/tokens/
+ * spans/evals are whatever the SSE frame carried — null when unknown,
+ * rendered as "—". They are never fabricated for real traces.
+ */
 export interface LiveTrace {
   key: string;
   id: string;
@@ -228,14 +252,16 @@ export interface LiveTrace {
   channel: string;
   amount: number;
   verdict: VerdictKind;
-  latency: number;
-  tokens: number;
-  spans: number;
-  evals: { g: number; p: number; rc: number };
+  latency: number | null;
+  tokens: number | null;
+  spans: number | null;
+  /** compact eval keys g/p/rc = groundedness / policy_fit / reason_code (0..1) */
+  evals: { g: number; p: number; rc: number } | null;
   failing: boolean;
   t: number;
 }
 
+/** A Phoenix self-query log row (real: GET /api/phoenix/queries; demo: synthetic). */
 export interface McpEntry {
   key: string;
   time: string;
@@ -251,22 +277,225 @@ export interface HighRiskCluster {
   trend: number[];
 }
 
-export interface LiveState {
-  tick: number;
-  liveTxn: number;
-  prevented: number;
-  underInv: number;
-  autoCleared: number;
-  spans: number;
-  spansPerMin: number;
-  tracesToday: number;
-  evals: Record<EvalKey, number>;
-  evalSeries: Record<EvalKey, number[]>;
-  verdicts: Record<VerdictKind, number>;
-  /** rolling history of each command-center KPI, so its sparkline reflects its own live trend */
-  kpiHist: { suspicious: number[]; underInv: number[]; prevented: number[]; auto: number[] };
-  highRisk: HighRiskCluster[];
-  stream: LiveTrace[];
-  mcp: McpEntry[];
-  lastVerdict: VerdictKind | null;
+/** Slimmed health snapshot kept in live state for labels/badges. */
+export interface AgentHealthInfo {
+  mode: string;
+  degraded: boolean;
+  phoenix: boolean;
+  endpoint: string | null;
+  project: string;
+  exportErrors: number;
+  policyVersion: string;
+}
+
+/** A row in the review queue, normalized across mock and live sources.
+ *  Live queue items have no verdict/score/SLA until investigated — null, not invented. */
+export interface QueueItem {
+  id: string;
+  amount: number;
+  channel: string;
+  payeeName: string;
+  score: number | null;
+  verdict: VerdictKind | null;
+  sla: string | null;
+  ago: string | null;
+  status: "queue" | "cleared";
+}
+
+/* ============================================================
+   Agent backend contract types (mirror fraudlens-contract.md)
+   ============================================================ */
+
+export interface AgentHealth {
+  ok: boolean;
+  mode: string;
+  degraded: boolean;
+  fallback_count: number;
+  tracing: {
+    phoenix: boolean;
+    endpoint: string | null;
+    project: string;
+    spans: number;
+    export_errors: number;
+  };
+  investigations: number;
+  policy_version: string;
+}
+
+/** GET /api/queue item (no expected_verdict — labels are never leaked). */
+export interface AgentTxn {
+  id: string;
+  amount: number;
+  channel: string;
+  payer: string;
+  payer_vpa: string;
+  payee: string;
+  payee_vpa: string;
+  new_beneficiary: boolean;
+  device_new: boolean;
+  sim_swap: boolean;
+}
+
+export interface AgentRecord {
+  trace_id: string;
+  txn: string;
+  config_version: string;
+  verdict: {
+    verdict: VerdictKind;
+    score: number;
+    confidence?: number;
+    contributing?: string[];
+    summary?: string;
+  };
+  reason_code?: { en: string; hi: string; cited_clauses: string[] };
+  evals: { groundedness: number; policy_fit: number; reason_code: number };
+  signals?: Signal[];
+  retrieved_clauses?: string[];
+  similar_cases?: { id: string; match: number; outcome: string }[];
+  graph_path?: string;
+  degraded: boolean;
+}
+
+/** GET /api/investigation/{txn} — record fields plus cockpit fields. */
+export interface InvestigationDetail {
+  id: string;
+  utr?: string;
+  amount: number;
+  channel: string;
+  time?: string;
+  ago?: string;
+  payer: Party;
+  payee: Party;
+  tenant?: string;
+  device?: string;
+  deviceNew?: boolean;
+  location?: string;
+  locFlag?: string | null;
+  score: number;
+  band?: string;
+  conf: number;
+  verdict: VerdictKind;
+  status?: string;
+  sla?: string;
+  priority?: number;
+  signals: Signal[];
+  reason_en: string;
+  reason_hi: string;
+  agent_summary: string;
+  similar: SimilarCase[];
+  policy_cites: PolicyCite[];
+  recommend: string;
+  trace?: string;
+  evals?: { groundedness: number; policy_fit: number; reason_code: number };
+  /** real account-graph walk — null if the payload was missing/invalid */
+  graph?: Graph | null;
+  /** real captured OTel spans — null if the payload was missing/invalid */
+  traceDetail?: Trace | null;
+  config_version?: string;
+  retrieved_clauses?: string[];
+  degraded?: boolean;
+}
+
+export interface PolicyInfo {
+  version: string;
+  reason_code_clauses: string[];
+  top_k: number;
+  min_score: number;
+  require_clause: string | null;
+  rule_weights: Record<string, number>;
+}
+
+export interface PolicyHistoryEntry {
+  version: string;
+  applied_at: string;
+  summary: string;
+  proposal_id: string | null;
+}
+
+export interface AgentExperiment {
+  id: string;
+  cases: number;
+  source: string;
+  metrics: { key: string; base: number; prop: number; delta: number; target: number }[];
+}
+
+/** POST /api/improve/propose result. Healthy case: awaiting_approval=false + status "healthy". */
+export interface AgentProposal {
+  id: string;
+  from_version: string;
+  to_version?: string;
+  failing_count: number;
+  affected: string[];
+  source?: "phoenix" | "store";
+  awaiting_approval: boolean;
+  status?: string;
+  message?: string;
+  diagnosis?: { pattern: string; affected_count: number; failure_mode: string };
+  proposal?: {
+    intervention_type: string;
+    rationale: string;
+    diff_before: string[];
+    diff_after: string[];
+    config_changes: {
+      add_clauses: string[];
+      top_k_delta: number;
+      min_score_delta: number;
+      require_clause: string | null;
+    };
+  };
+  rails?: { rails: { name: string; passed: boolean; detail: string }[]; all_passed: boolean };
+  experiment?: AgentExperiment;
+}
+
+export interface ApproveResult {
+  applied_version: string;
+  proposal_id: string;
+  rerun: { txn: string; reason_code: number }[];
+  reason_code_after: number;
+}
+
+export interface ImproveHistoryEntry {
+  id: string;
+  proposed_at: string;
+  from_version: string;
+  to_version: string;
+  status: "pending" | "applied" | "superseded";
+  failing_count: number;
+  experiment: AgentExperiment | null;
+  applied_at: string | null;
+}
+
+export interface DecisionRecord {
+  id: string;
+  txn_id: string;
+  action: "approve" | "block" | "stepup" | "escalate";
+  note: string | null;
+  at: string;
+  policy_version: string;
+}
+
+export interface PhoenixQuery {
+  at: string;
+  query: string;
+  result: string;
+  source: "phoenix" | "store";
+}
+
+/** SSE `trace` event frame. latencyMs/spans are REAL values or null — never fabricated. */
+export interface AgentTraceEvent {
+  type: "trace";
+  id: string;
+  txn: string;
+  payer?: string;
+  payee?: string;
+  channel?: string;
+  amount?: number;
+  op?: string;
+  verdict: VerdictKind;
+  score?: number;
+  evals?: { g: number; p: number; rc: number };
+  version?: string;
+  degraded?: boolean;
+  latencyMs: number | null;
+  spans: number | null;
 }

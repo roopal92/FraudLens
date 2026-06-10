@@ -29,6 +29,7 @@ import type {
   McpEntry,
   HighRiskCluster,
 } from "./types";
+import { EVAL_TARGETS_PCT } from "./constants";
 
 export const inr = (n: number) => "₹" + n.toLocaleString("en-IN");
 export const inrShort = (n: number) => {
@@ -58,11 +59,11 @@ export const VERDICTS: VerdictBucket[] = [
   { k: "block", label: "Block", n: 214, cls: "block" },
 ];
 
-/* ---- eval health (LLM-as-judge, rolling) ---- */
+/* ---- eval health (LLM-as-judge, rolling) — targets from the shared constant ---- */
 export const EVALS: Record<EvalKey, EvalStat> = {
-  groundedness: { v: 91, d: +2, target: 90 },
-  policyfit: { v: 86, d: -3, target: 90 }, // the soft spot the lab fixes
-  reasoncode: { v: 78, d: -6, target: 85 }, // the failing one
+  groundedness: { v: 91, d: +2, target: EVAL_TARGETS_PCT.groundedness },
+  policyfit: { v: 86, d: -3, target: EVAL_TARGETS_PCT.policyfit }, // the soft spot the lab fixes
+  reasoncode: { v: 78, d: -6, target: EVAL_TARGETS_PCT.reasoncode }, // the failing one
 };
 
 /* sparkline series (0-100) — reason-code dipping then recovering after fix */
@@ -72,14 +73,23 @@ export const EVAL_SERIES: Record<EvalKey, number[]> = {
   reasoncode: [86, 85, 83, 82, 80, 79, 77, 76, 78, 79, 78, 78],
 };
 
-/* ---- system status strip ---- */
+/* ---- system status strip (demo snapshot; live pills come from /healthz) ---- */
 export const SYSTEM: SystemStatus[] = [
-  { k: "Tracing", detail: "OpenInference", state: "ok", note: "Ingesting" },
-  { k: "Evals", detail: "LLM-as-judge", state: "ok", note: "Live" },
-  { k: "Phoenix", detail: "MCP server", state: "ok", note: "Connected" },
-  { k: "ADK Agent", detail: "Gemini · v4.2", state: "warn", note: "Degraded eval" },
-  { k: "Policy", detail: "policy.yaml", state: "ok", note: "v2.4.1" },
+  { id: "tracing", k: "Tracing", detail: "OpenInference", state: "ok", note: "Ingesting" },
+  { id: "evals", k: "Evals", detail: "LLM-as-judge", state: "ok", note: "Live" },
+  { id: "phoenix", k: "Phoenix", detail: "OTLP export", state: "ok", note: "Connected" },
+  { id: "agent", k: "ADK Agent", detail: "Gemini · v4.2", state: "warn", note: "Degraded eval" },
+  { id: "policy", k: "Policy", detail: "policy.yaml", state: "ok", note: "v2.4.1" },
 ];
+
+/** Demo analyst identity — there is no auth/session; the cockpit acknowledges
+ *  this is a fixed demo persona (single source for NavRail + audit copy). */
+export const ANALYST = {
+  initials: "SP",
+  name: "S. Pillai",
+  role: "Fraud Analyst · L2",
+  demo: true,
+} as const;
 
 /* ============================================================
    transaction queue
@@ -701,6 +711,24 @@ export const AUDIT: AuditEntry[] = [
   { id: "A-44215", t: "BLOCK verdict emitted", who: "ADK agent", txn: "TXN-9F39E1", when: "9m ago", kind: "verdict" },
   { id: "A-44214", t: "Analyst override → HOLD", who: "S. Pillai", txn: "TXN-9F3902", when: "18m ago", kind: "human" },
   { id: "A-44213", t: "Policy v2.4.1 activated", who: "A. Banerjee", txn: "policy.yaml", when: "4d ago", kind: "version" },
+];
+
+/* demo rows for the Phoenix experiments table (live rows come from /api/improve/history) */
+export interface ExperimentRow {
+  id: string;
+  ds: string;
+  n: number;
+  g: string;
+  p: string;
+  rc: string;
+  s: string;
+  sc: string;
+}
+export const EXPERIMENTS_DEMO: ExperimentRow[] = [
+  { id: "EXP-2210", ds: "failing_reasoncodes", n: 34, g: "+10", p: "+11", rc: "+18", s: "pending", sc: "px" },
+  { id: "EXP-2188", ds: "scam_cluster_block", n: 120, g: "+2", p: "+5", rc: "+1", s: "shipped", sc: "ok" },
+  { id: "EXP-2090", ds: "verdict_rationale", n: 88, g: "+4", p: "+1", rc: "+3", s: "shipped", sc: "ok" },
+  { id: "EXP-1977", ds: "min_score_sweep", n: 64, g: "+1", p: "−2", rc: "−3", s: "rolled-back", sc: "risk" },
 ];
 
 /* recent self-improvement proposals (command center list) */
