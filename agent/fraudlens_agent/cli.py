@@ -1,83 +1,121 @@
-"""`fraudlens` CLI — demo the self-improving multi-agent system end to end."""
+"""`fraudlens` CLI — demo and operate the self-improving multi-agent system.
+
+Commands:
+  demo            full story: investigate → diagnose → propose → experiment →
+                  (simulated) approval → re-run. Approval is explicitly noted
+                  as simulated.
+  investigate ID  one transaction, JSON record on stdout
+  improve         run the loop UP TO the approval gate; --approve applies it
+  serve           run the HTTP/SSE service
+"""
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
+import logging
+
+from . import evals
+from .config import load_settings
+from .runtime import Runtime, build_runtime
 
 
 def _hr(title: str) -> None:
     print("\n" + "─" * 64 + f"\n  {title}\n" + "─" * 64)
 
 
-async def _demo() -> None:
-    from . import domain, store
-    from .improve import approve_and_apply, propose_improvement
-    from .llm import mode
-    from .pipeline import investigate
-    from .tracing import status
-
-    print(f"FraudLens · multi-agent investigation · model={mode()} · tracing={status()}")
+async def _demo(rt: Runtime) -> None:
+    print(f"FraudLens · multi-agent investigation · mode={rt.settings.mode} "
+          f"· tracing={rt.tracing.status()}")
 
     _hr("1. Investigate the suspicious-transaction queue (real ADK agents)")
-    for tid in domain.TXNS:
-        r = await investigate(tid)
-        e = r["evals"]
-        print(f"  {tid}  {r['verdict']['verdict']:6s} score={r['verdict']['score']:>3}  "
+    target = evals.EVAL_TARGETS["reason_code"]
+    for tid in rt.registry.seed_ids():
+        rec = await rt.pipeline.investigate(tid)
+        e = rec["evals"]
+        print(f"  {tid}  {rec['verdict']['verdict']:6s} score={rec['verdict']['score']:>3}  "
               f"G={e['groundedness']:.2f} P={e['policy_fit']:.2f} RC={e['reason_code']:.2f}"
-              + ("   ← reason-code below target" if e["reason_code"] < 0.85 else ""))
+              + ("   ← reason-code below target" if e["reason_code"] < target else ""))
 
-    failing = store.failing(0.85)
+    failing = rt.store.failing(target)
     _hr(f"2. Continuous evals flag {len(failing)} weak verdicts → agent reads its OWN traces")
-    imp = await propose_improvement()
-    print(f"  diagnosis : {imp['diagnosis']['pattern']}")
-    print(f"  proposal  : {imp['proposal']['intervention_type']} — {imp['proposal']['rationale']}")
-    print(f"  rails     : all_passed={imp['rails']['all_passed']}")
-    print(f"  experiment {imp['experiment']['id']} ({imp['experiment']['cases']} cases, baseline vs proposed):")
-    for m in imp["experiment"]["metrics"]:
-        print(f"    {m['key']:12s} {m['base']:.2f} → {m['prop']:.2f}  (+{round(m['delta']*100)} pts, target {m['target']})")
+    proposal = await rt.improver.propose_improvement()
+    if not proposal.get("awaiting_approval"):
+        print(f"  {proposal.get('message', 'healthy — nothing to improve')}")
+        return
+    print(f"  source    : failing traces read from {proposal['source']}")
+    print(f"  diagnosis : {proposal['diagnosis']['pattern']}")
+    print(f"  proposal  : {proposal['proposal']['intervention_type']} — "
+          f"{proposal['proposal']['rationale']}")
+    print(f"  changes   : {proposal['proposal']['config_changes']}")
+    print(f"  rails     : all_passed={proposal['rails']['all_passed']}")
+    exp = proposal["experiment"]
+    print(f"  experiment {exp['id']} ({exp['cases']} cases, source={exp['source']}, "
+          f"baseline vs proposed):")
+    for m in exp["metrics"]:
+        print(f"    {m['key']:12s} {m['base']:.2f} → {m['prop']:.2f}  "
+              f"({round(m['delta'] * 100):+d} pts, target {m['target']})")
 
-    _hr("3. Human approves the bounded edit → version bump → re-run failing cases")
-    print(f"  before: {domain.ACTIVE.version}  clauses={domain.ACTIVE.reason_code_clauses}")
-    applied = await approve_and_apply()
-    print(f"  after : {domain.ACTIVE.version}  clauses={domain.ACTIVE.reason_code_clauses}")
-    print(f"  re-run reason-code → {applied['reason_code_after']}  (was 0.72)")
-    print("\n  ✓ The agent learned from its own traces and fixed itself — human-approved, fully audited.")
+    _hr("3. Approval gate")
+    before = rt.policy.current
+    print("  NOTE: this demo SIMULATES the human approval — in the cockpit/API a human")
+    print(f"  must POST /api/improve/approve with proposal_id={proposal['id']}.")
+    print(f"  before: {before.version}  clauses={list(before.reason_code_clauses)}")
+    applied = await rt.improver.approve_and_apply(proposal["id"])
+    after = rt.policy.current
+    rc_before = exp["metrics"][-1]["base"]
+    print(f"  after : {after.version}  clauses={list(after.reason_code_clauses)}")
+    print(f"  re-run reason-code → {applied['reason_code_after']:.2f}  (was {rc_before:.2f})")
+    print("\n  ✓ The agent learned from its own traces and fixed itself — measured, audited,"
+          " approval simulated above.")
+
+
+async def _improve(rt: Runtime, approve: bool) -> dict:
+    proposal = await rt.improver.propose_improvement()
+    out: dict = {"proposal": proposal}
+    if approve and proposal.get("awaiting_approval"):
+        out["applied"] = await rt.improver.approve_and_apply(proposal["id"])
+    elif not approve and proposal.get("awaiting_approval"):
+        out["note"] = ("proposal is pending; re-run with --approve (or POST /api/improve/approve) "
+                       "to apply it")
+    return out
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(prog="fraudlens", description="FraudLens self-improving multi-agent system")
-    sub = p.add_subparsers(dest="cmd")
-    sub.add_parser("demo", help="run the full self-improvement story")
-    iv = sub.add_parser("investigate", help="investigate one transaction")
-    iv.add_argument("txn")
-    sub.add_parser("improve", help="run the self-improvement loop")
-    sv = sub.add_parser("serve", help="run the HTTP/SSE service")
-    sv.add_argument("--port", type=int, default=8088)
-    sv.add_argument("--host", default="0.0.0.0")
-    args = p.parse_args()
+    parser = argparse.ArgumentParser(prog="fraudlens",
+                                     description="FraudLens self-improving multi-agent system")
+    sub = parser.add_subparsers(dest="cmd")
+    sub.add_parser("demo", help="run the full self-improvement story (approval simulated)")
+    p_inv = sub.add_parser("investigate", help="investigate one transaction")
+    p_inv.add_argument("txn")
+    p_imp = sub.add_parser("improve", help="run the self-improvement loop up to the approval gate")
+    p_imp.add_argument("--approve", action="store_true",
+                       help="apply the proposal after the gate (explicit human action)")
+    p_srv = sub.add_parser("serve", help="run the HTTP/SSE service")
+    p_srv.add_argument("--port", type=int, default=8088)
+    p_srv.add_argument("--host", default="0.0.0.0")
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s · %(message)s")
+    logging.getLogger("fraudlens").setLevel(logging.WARNING)  # CLI output stays readable
 
     if args.cmd == "serve":
         import uvicorn
-        uvicorn.run("fraudlens_agent.server:app", host=args.host, port=args.port)
+        uvicorn.run("fraudlens_agent.server:create_app", factory=True,
+                    host=args.host, port=args.port)
         return
 
-    from .tracing import setup_tracing
-    setup_tracing()
-
-    if args.cmd == "investigate":
-        from .pipeline import investigate
-        print(json.dumps(asyncio.run(investigate(args.txn)), indent=2, ensure_ascii=False))
-    elif args.cmd == "improve":
-        from .improve import approve_and_apply, propose_improvement
-
-        async def _run():
-            imp = await propose_improvement()
-            applied = await approve_and_apply()
-            return {"proposal": imp, "applied": applied}
-        print(json.dumps(asyncio.run(_run()), indent=2, ensure_ascii=False))
-    else:
-        asyncio.run(_demo())
+    rt = build_runtime(load_settings())
+    try:
+        if args.cmd == "investigate":
+            print(json.dumps(asyncio.run(rt.pipeline.investigate(args.txn)),
+                             indent=2, ensure_ascii=False))
+        elif args.cmd == "improve":
+            print(json.dumps(asyncio.run(_improve(rt, args.approve)), indent=2, ensure_ascii=False))
+        else:
+            asyncio.run(_demo(rt))
+    finally:
+        rt.tracing.shutdown()  # flush spans on CLI exit
 
 
 if __name__ == "__main__":

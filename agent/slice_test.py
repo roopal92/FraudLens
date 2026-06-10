@@ -2,21 +2,20 @@
 + OpenInference span emission all work offline (no Gemini key, no Phoenix server)."""
 import asyncio
 import json
-from typing import Any, AsyncGenerator, Literal
-
-from pydantic import BaseModel
+from collections.abc import AsyncGenerator
+from typing import Any, Literal
 
 from google.adk.agents import LlmAgent
-from google.adk.runners import InMemoryRunner
 from google.adk.models import BaseLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
+from google.adk.runners import InMemoryRunner
 from google.genai import types
-
+from openinference.instrumentation.google_adk import GoogleADKInstrumentor
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor, ConsoleSpanExporter
-from openinference.instrumentation.google_adk import GoogleADKInstrumentor
+from opentelemetry.sdk.trace.export import ConsoleSpanExporter, SimpleSpanProcessor
+from pydantic import BaseModel
 
 # --- (b)/(c): tracing via console exporter (proves spans fire; no Phoenix needed) ---
 _provider = TracerProvider()
@@ -25,8 +24,9 @@ otel_trace.set_tracer_provider(_provider)
 GoogleADKInstrumentor().instrument(tracer_provider=_provider)
 
 # also confirm phoenix register() doesn't hang/throw with no server listening
-import time
-from phoenix.otel import register as _phx_register
+import time  # noqa: E402
+
+from phoenix.otel import register as _phx_register  # noqa: E402
 
 
 class Verdict(BaseModel):
@@ -41,7 +41,9 @@ class DeterministicLlm(BaseLlm):
     model_config = {"arbitrary_types_allowed": True, "extra": "allow"}
     responder: Any = None
 
-    async def generate_content_async(self, llm_request: LlmRequest, stream: bool = False) -> AsyncGenerator[LlmResponse, None]:
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
         text = self.responder(llm_request)
         yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text=text)]))
 
@@ -68,7 +70,8 @@ async def main():
     # (c) register() must not hang/throw with no Phoenix
     t0 = time.time()
     try:
-        _phx_register(endpoint="http://localhost:6006/v1/traces", batch=True, set_global_tracer_provider=False, verbose=False)
+        _phx_register(endpoint="http://localhost:6006/v1/traces", batch=True,
+                      set_global_tracer_provider=False, verbose=False)
         print(f"[c] phoenix.register() returned in {time.time()-t0:.2f}s (no hang)")
     except Exception as e:
         print(f"[c] phoenix.register() raised (non-fatal): {type(e).__name__}: {e}")
@@ -82,7 +85,8 @@ async def main():
     out = sess.state.get("verdict")
     print("\n[a] output_schema parsed from DeterministicLlm:", out)
     assert out and out["verdict"] == "block" and out["score"] == 92, "schema parse failed"
-    print("\n=== SLICE OK: Runner + output_schema + per-instance DeterministicLlm + OpenInference span all work offline ===")
+    print("\n=== SLICE OK: Runner + output_schema + per-instance DeterministicLlm"
+          " + OpenInference span all work offline ===")
 
 
 if __name__ == "__main__":
