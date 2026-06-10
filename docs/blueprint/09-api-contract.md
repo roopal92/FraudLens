@@ -1,5 +1,7 @@
 ## 9. API Contract & Integration
 
+> **Superseded by the implemented contract — see `agent/README.md` and `agent/fraudlens_agent/server.py`.** The endpoint table in §9.2 below has been updated to the implemented contract; the prose and payload examples in the rest of this chapter may lag it. Where they disagree, the implementation is authoritative.
+
 This section is the wire-level reference for the boundary between the two deployables: the Next.js 16 cockpit (repo root) and the `google-adk` Python agent service (`agent/`, package `fraudlens_agent`, served by `server.py`). It specifies every HTTP endpoint, the Server-Sent-Events (SSE) protocol, the rich investigation-detail object, CORS, exactly how the cockpit consumes each endpoint, the error/timeout/fallback behaviour, and how the contract is versioned and extended.
 
 The governing design principle — derived and defended throughout — is **the cockpit must render fully without the agent, and progressively upgrade to real data when the agent is reachable.** The contract is therefore *additive and optional*: the frontend treats the backend as an enrichment source, never a hard dependency. The single switch is the build-time env var `NEXT_PUBLIC_AGENT_URL`.
@@ -24,15 +26,22 @@ All paths are relative to `NEXT_PUBLIC_AGENT_URL` (e.g. `https://fraudlens-agent
 
 | Method | Path | Purpose | Request | Response shape |
 |---|---|---|---|---|
-| GET | `/healthz` | Liveness + mode + tracing + store size + active policy version | — | `{ ok, mode, tracing:{phoenix,spans,endpoint}, investigations, policy_version, active_clauses[] }` |
-| GET | `/api/queue` | The suspicious-transaction work queue (seed txns) | — | `[{ id, amount, channel, payer, payee, expected }]` |
-| POST | `/api/investigate` | Run the multi-agent investigation on one txn | `{ txn_id: string }` | The full `investigate()` record (verdict, reason_code, evals, signals, similar_cases, retrieved_clauses, trace_id, config_version) |
-| GET | `/api/investigation/{txn_id}` | Rich cockpit-shaped detail from a real agent run | path param `txn_id` | The detail object — see §9.5; or `{ error: "unknown txn" }` |
-| GET | `/api/traces` | Recent investigations (the aggregate feed) | query `n` (default 30) | `[ AgentRec ]` from the in-process store |
-| GET | `/api/stream` | SSE — live stream of real agent investigations | — | `text/event-stream`; frames `hello` / `trace` / `error` (see §9.4) |
-| GET | `/api/policy` | Active policy config + version | — | `{ version, reason_code_clauses[], top_k, min_score, require_clause }` |
-| POST | `/api/improve/propose` | Run the self-improvement loop up to the human approval gate | — | Proposal object — see §9.6 |
-| POST | `/api/improve/approve` | Human-approve → apply bounded edit + version bump + re-run | — | `{ applied_version, rerun:[{txn,reason_code}], reason_code_after }` |
+| GET | `/healthz` | Liveness + mode + degradation + tracing + store size + active policy version | — | `{ ok, mode, degraded, fallback_count, tracing:{phoenix,endpoint,project,spans,export_errors}, investigations, policy_version }` |
+| GET | `/api/queue` | The suspicious-transaction work queue (seed txns; **no `expected_verdict`** — labels are never leaked) | — | `[{ id, amount, channel, payer, payer_vpa, payee, payee_vpa, new_beneficiary, device_new, sim_swap }]` |
+| POST | `/api/investigate` | Run the multi-agent investigation on one txn | `{ txn_id: string }` | `InvestigationRecord` (verdict, reason_code, evals, signals, similar_cases, retrieved_clauses, trace_id, config_version, degraded); unknown txn → **404** `{ detail }` |
+| GET | `/api/investigation/{txn_id}` | Rich cockpit-shaped detail from a real agent run | path param `txn_id` | The detail object — see §9.5; unknown txn → **404** `{ detail }` |
+| GET | `/api/traces` | Recent investigations (the aggregate feed) | query `n` (default 30, **clamped to [1, 200]**) | `[ InvestigationRecord ]` from the in-process store |
+| GET | `/api/stream` | SSE — live stream of real agent investigations | — | `text/event-stream`; events `hello` / `trace` / `improvement` / `error` (see §9.4) |
+| GET | `/api/policy` | Active policy config + version | — | `{ version, reason_code_clauses[], top_k, min_score, require_clause, rule_weights }` |
+| GET | `/api/policy/history` | Applied policy versions over time | — | `[{ version, applied_at, summary, proposal_id }]` |
+| POST | `/api/improve/propose` | Run the self-improvement loop up to the human approval gate | — | Proposal object (id `IMP-XXXX`, diagnosis, bounded edit, rails, experiment, `awaiting_approval`) — see §9.6; healthy store → `{ id:"IMP-NONE", status:"healthy", … }` |
+| POST | `/api/improve/approve` | Human-approve → apply bounded edit + version bump + re-run | `{ proposal_id: string }` | `{ applied_version, proposal_id, rerun:[{txn,reason_code}], reason_code_after }`; **409** `{ detail }` on no pending proposal / id mismatch / failed safety rails |
+| GET | `/api/improve/history` | Proposal audit log | — | `[{ id, proposed_at, from_version, to_version, status: pending\|applied\|superseded, failing_count, experiment, applied_at }]` |
+| POST | `/api/decisions` | Persist an analyst decision on a txn | `{ txn_id, action: approve\|block\|stepup\|escalate, note? }` | `{ id:"DEC-XXXX", txn_id, action, note, at, policy_version }`; unknown txn → **404** |
+| GET | `/api/decisions` | Recent analyst decisions | query `n` (default 50) | `[ DecisionRecord ]` |
+| GET | `/api/phoenix/queries` | Log of the Phoenix `SpanQuery` / annotation reads the backend actually performed (feeds the cockpit's self-query panel) | query `n` (default 20) | `[{ at, query, result, source: phoenix\|store }]` |
+
+**Error conventions.** Unknown resources return **404** with FastAPI's `{ "detail": str }`; invalid state returns **409**; validation errors return **422**. The server never returns `200` with an `{ error: … }` body. (The SSE event set is `hello`, `trace`, `improvement`, `error`.)
 
 **Derivation — REST verbs and resource shapes.** Reads are `GET`, side-effecting actions are `POST`. `/api/investigate` and the two `/api/improve/*` actions mutate or generate state (an investigation record; a proposal computed by re-running; the active config), so they are `POST` even though `/api/improve/propose` takes no body — it is an *action* ("run the loop now"), not a resource fetch, and modelling it as `GET` would invite proxy/browser caching of a non-idempotent, expensive computation. `/api/investigation/{txn_id}` is a `GET` because from the client's standpoint it is "fetch the detail for this txn"; that the server runs a real investigation to produce it is an implementation detail hidden behind read semantics, and it is safe to repeat.
 

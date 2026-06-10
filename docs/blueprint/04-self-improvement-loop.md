@@ -4,7 +4,7 @@ This is the centerpiece of FraudLens. Every other subsystem (the multi-agent gra
 
 > The agent reads its **own** failing traces, diagnoses the common failure pattern, proposes a **bounded** configuration edit, **proves** the edit helps by re-running the failing cases under both the old and the new config and **measuring** the per-metric delta, then a human approves, the policy version bumps, and the previously-failing cases re-run and pass.
 
-The word that matters is **measured**. Nothing in the success path is hardcoded. The eval lift is computed by executing the same agent graph twice under two configs and subtracting. If you broke the §9 mechanism, the delta would collapse to zero and the experiment would honestly report "no improvement." That property — that the demo *could* fail — is what separates this from theatre.
+The word that matters is **measured**: the eval lift is computed by executing the same agent graph twice under two configs and subtracting. (Accuracy note: the scorers themselves are seeded toward the §9 storyline — offline via the `domain.score_reason_code` step function, online via an explicit §9 instruction appended to the judge prompts — so while the delta is genuinely computed by re-running, the failure mode and its fix are baked in by construction.) If you broke the §9 mechanism, the delta would collapse to zero and the experiment would honestly report "no improvement." That property — that the demo *could* fail — is what separates this from theatre.
 
 All file references below are to `agent/fraudlens_agent/` unless noted.
 

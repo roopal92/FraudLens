@@ -1,11 +1,44 @@
+# ============================================================
+# Root .dockerignore — cockpit (Next.js) image build context.
+# `next build` needs: package.json, bun.lock, next.config.ts,
+# tsconfig.json, next-env.d.ts, app/, components/, screens/, lib/, public/.
+# Everything else stays out of the context.
+# ============================================================
+
+# VCS / CI
+.git
+.github
+.gitignore
+
+# Node / build output (deps are installed inside the image)
 node_modules
 .next
-.git
-.claude
+out
+*.tsbuildinfo
 npm-debug.log*
-.DS_Store
+*.log
+
+# Python agent backend — built separately via agent/Dockerfile
+agent
+.venv
+**/__pycache__
+
+# Docs, screenshots, dead prototype — not needed by next build
+docs
+screenshots
+src
+styles.css
+*.html
+*.md
+
+# Docker files themselves
 Dockerfile
 .dockerignore
-README.md
-*.local
+
+# Local tooling / secrets / OS cruft
+.claude
+.codex
+.thumbnail
 .env*
+*.local
+.DS_Store

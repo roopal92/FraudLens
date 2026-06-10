@@ -17,6 +17,11 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 ENV NEXT_TELEMETRY_DISABLED=1
+# NEXT_PUBLIC_* vars are inlined into the bundle at BUILD time — they must be
+# supplied here as a build arg (docker build --build-arg NEXT_PUBLIC_AGENT_URL=...).
+# Setting them at runtime (e.g. Cloud Run --set-env-vars) has no effect.
+ARG NEXT_PUBLIC_AGENT_URL
+ENV NEXT_PUBLIC_AGENT_URL=$NEXT_PUBLIC_AGENT_URL
 RUN bun run build
 
 # ---- run: minimal Node runtime ----

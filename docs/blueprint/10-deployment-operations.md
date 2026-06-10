@@ -324,7 +324,7 @@ Then create the `fraudlens_agent/` package modules (`domain.py`, `tools.py`, `ll
 
 ### 10.9 Deploying to Cloud Run
 
-Each service builds and deploys independently. Using `gcloud run deploy --source` (Cloud Build picks up the Dockerfile):
+Each service builds and deploys independently.
 
 ```bash
 # Agent — Vertex example (no key; ADC via the runtime service account)
@@ -332,11 +332,22 @@ gcloud run deploy fraudlens-agent --source agent/ --region <region> \
   --allow-unauthenticated --port 8080 \
   --set-env-vars GOOGLE_GENAI_USE_VERTEXAI=TRUE,GOOGLE_CLOUD_PROJECT=<proj>,GOOGLE_CLOUD_LOCATION=global,FRAUDLENS_MODEL=gemini-2.5-flash,PHOENIX_COLLECTOR_ENDPOINT=<phoenix-url>
 
-# Cockpit — point it at the agent URL (baked at build time)
-gcloud run deploy fraudlens-cockpit --source . --region <region> \
-  --allow-unauthenticated --port 8080 \
-  --set-env-vars NEXT_PUBLIC_AGENT_URL=https://fraudlens-agent-xxxx.run.app
+# Cockpit — NEXT_PUBLIC_AGENT_URL is inlined at BUILD time (§ env table above),
+# so it must be a docker build arg, NOT a runtime --set-env-vars:
+docker build --build-arg NEXT_PUBLIC_AGENT_URL=https://fraudlens-agent-xxxx.run.app \
+  -t <region>-docker.pkg.dev/<proj>/fraudlens/cockpit:latest .
+docker push <region>-docker.pkg.dev/<proj>/fraudlens/cockpit:latest
+gcloud run deploy fraudlens-cockpit \
+  --image <region>-docker.pkg.dev/<proj>/fraudlens/cockpit:latest \
+  --region <region> --allow-unauthenticated --port 8080
 ```
+
+A plain `gcloud run deploy fraudlens-cockpit --source .` also works, but Cloud Build cannot
+pass `--build-arg` to the Dockerfile that way, so the resulting image has no agent URL baked
+in and runs in demo (mock) mode. Setting `NEXT_PUBLIC_AGENT_URL` with `--set-env-vars` at
+deploy time has **no effect** — the already-built bundle never reads it. To bake the URL via
+Cloud Build, use a `cloudbuild.yaml` whose docker build step forwards a substitution as the
+build arg.
 
 | Concern | Agent | Cockpit |
 |---|---|---|

@@ -188,9 +188,10 @@ judges read both. The record is the offline analogue of session state.
 two concurrent investigations must not see each other's `Working`. A `ContextVar`
 keeps the value bound to the current execution context. The docstring is explicit that
 this holds "when they don't fan out across tasks"; for the one place that *does* fan
-out — the parallel judge panel — the server additionally serializes investigations
-with an async lock so that a single `CURRENT` is unambiguous during the parallel signal
-stage. `current()` raises `RuntimeError("no active FraudLens investigation context")`
+out — the parallel judge panel — the docstring promises that the server serializes
+investigations with an async lock, but **no such lock exists in the code**: correctness
+rests on each request/loop iteration being a single asyncio task and on the judges being
+read-only against `Working`. `current()` raises `RuntimeError("no active FraudLens investigation context")`
 if called with no `Working` set, turning a missing-context bug into a loud failure
 rather than silent wrong output.
 
